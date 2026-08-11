@@ -1,4 +1,5 @@
 import collections
+import copy
 import json
 import threading
 import time
@@ -50,6 +51,9 @@ from unilabos.resources.resource_tracker import (
     RETURN_UNILABOS_SAMPLES,
     JSON_UNILABOS_PARAM,
     PARAM_SAMPLE_UUIDS, SampleUUIDsType, LabSample,
+    PLR_CONFIG_ROOT_KEYS,
+    TRACKER_STATE_KEYS,
+    merge_resource_sites,
 )
 from unilabos.ros.initialize_device import initialize_device_from_dict
 from unilabos.ros.msgs.message_converter import (
@@ -1232,7 +1236,25 @@ class HostNode(BaseROS2DeviceNode):
                 if resource_dict.get("id") not in physical_setup_graph.nodes:
                     physical_setup_graph.add_node(resource_dict["id"], **resource_dict)
                 else:
-                    physical_setup_graph.nodes[resource_dict["id"]]["data"].update(resource_dict.get("data", {}))
+                    graph_node = physical_setup_graph.nodes[resource_dict["id"]]
+                    graph_node["data"].update(resource_dict.get("data", {}))
+                    for state_key in TRACKER_STATE_KEYS:
+                        if resource_dict.get(state_key) is not None:
+                            graph_node["data"].pop(state_key, None)
+                            graph_node[state_key] = resource_dict[state_key]
+                    incoming_sites = resource_dict.get("sites")
+                    if incoming_sites is not None:
+                        graph_node["sites"] = merge_resource_sites(
+                            graph_node.get("sites"), incoming_sites
+                        )
+                    for root_key in PLR_CONFIG_ROOT_KEYS:
+                        if root_key == "sites":
+                            continue
+                        if resource_dict.get(root_key) is not None:
+                            graph_node[root_key] = resource_dict[root_key]
+                    for geometry_key in ("position", "pose"):
+                        if resource_dict.get(geometry_key) is not None:
+                            graph_node[geometry_key] = resource_dict[geometry_key]
 
         response.response = _fast_dumps_str(uuid_mapping) if success else "FAILED"
         self.lab_logger().info(f"[Host Node-Resource] Resource tree add completed, success: {success}")
@@ -1436,6 +1458,18 @@ class HostNode(BaseROS2DeviceNode):
         resources = [convert_from_ros_msg(resource) for resource in request.resources]
         self.lab_logger().info(f"[Host Node-Resource] Add request received: {len(resources)} resources")
 
+        # 在产生后端写入前完成根字段迁移和双向校验，避免远端成功后本地图更新失败。
+        normalized_inputs = copy.deepcopy(resources)
+        for resource in normalized_inputs:
+            if not resource.get("uuid"):
+                message_uuid = (resource.get("data") or {}).get("unilabos_uuid")
+                if message_uuid:
+                    resource["uuid"] = message_uuid
+        normalized_tree = ResourceTreeSet.from_raw_dict_list(normalized_inputs)
+        normalized_resources = [
+            node.res_content.model_dump(by_alias=True) for node in normalized_tree.all_nodes
+        ]
+
         success = False
         if len(self.bridges) > 0:  # 边的提交待定
             from unilabos.app.web.client import HTTPClient, http_client
@@ -1448,11 +1482,28 @@ class HostNode(BaseROS2DeviceNode):
         if success:
             from unilabos.resources.graphio import physical_setup_graph
 
-            for resource in resources:
+            for resource in normalized_resources:
                 if resource.get("id") not in physical_setup_graph.nodes:
                     physical_setup_graph.add_node(resource["id"], **resource)
                 else:
-                    physical_setup_graph.nodes[resource["id"]]["data"].update(resource["data"])
+                    graph_node = physical_setup_graph.nodes[resource["id"]]
+                    graph_node["data"].update(resource["data"])
+                    for state_key in TRACKER_STATE_KEYS:
+                        if resource.get(state_key) is not None:
+                            graph_node["data"].pop(state_key, None)
+                            graph_node[state_key] = resource[state_key]
+                    legacy_sites = (graph_node.get("config") or {}).pop("sites", None)
+                    current_sites = graph_node.get("sites", legacy_sites)
+                    if resource.get("sites") is not None:
+                        graph_node["sites"] = merge_resource_sites(current_sites, resource["sites"])
+                    for root_key in PLR_CONFIG_ROOT_KEYS:
+                        if root_key == "sites":
+                            continue
+                        if resource.get(root_key) is not None:
+                            graph_node[root_key] = resource[root_key]
+                    for geometry_key in ("position", "pose"):
+                        if resource.get(geometry_key) is not None:
+                            graph_node[geometry_key] = resource[geometry_key]
 
         self.lab_logger().info(f"[Host Node-Resource] Add request completed, success: {success}")
         return response

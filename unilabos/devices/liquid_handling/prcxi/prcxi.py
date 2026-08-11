@@ -55,7 +55,12 @@ from unilabos.devices.liquid_handling.liquid_handler_abstract import (
     TransferLiquidReturn,
 )
 from unilabos.registry.placeholder_type import ResourceSlot
-from unilabos.resources.resource_tracker import ResourceTreeSet
+from unilabos.resources.resource_tracker import (
+    ResourceSite,
+    ResourceTreeSet,
+    get_plr_template_name,
+    set_plr_template_name,
+)
 from unilabos.ros.nodes.base_device_node import BaseROS2DeviceNode
 
 
@@ -106,39 +111,98 @@ class PRCXI9300Deck(Deck):
         sites_out = []
         for i, site in enumerate(self._sites):
             occupied = self._get_site_resource(i)
-            sites_out.append({
-                "label": site["label"],
-                "visible": site.get("visible", True),
-                "occupied_by": occupied.name if occupied is not None else None,
-                "position": site["position"],
-                "size": site["size"],
-                "content_type": site["content_type"],
-            })
+            occupied_uuid = getattr(occupied, "unilabos_uuid", "") if occupied is not None else None
+            if occupied is not None and not occupied_uuid:
+                occupied_uuid = str(uuid.uuid4())
+                occupied.unilabos_uuid = occupied_uuid
+            payload = dict(site)
+            payload.pop("position", None)
+            payload.pop("size", None)
+            payload.pop("rotation", None)
+            payload.pop("occupied_by", None)
+            payload.update(
+                {
+                    "uuid": str(site.get("uuid") or uuid.uuid4()),
+                    "template_name": get_plr_template_name(self),
+                    "material_uuid": str(self.unilabos_uuid),
+                    "index": site.get("index", i),
+                    "label": str(site.get("label", f"T{i + 1}")),
+                    "visible": site.get("visible", True),
+                    "occupied_material_uuid": occupied_uuid,
+                    "content_type": site.get("content_type", self._DEFAULT_CONTENT_TYPE),
+                }
+            )
+            normalized = ResourceSite.model_validate(payload)
+            self._sites[i] = normalized.model_dump()
+            sites_out.append(normalized.model_dump())
         return sites_out
 
     def __init__(self, name: str, size_x: float, size_y: float, size_z: float,
                  sites: Optional[List[Dict[str, Any]]] = None, **kwargs):
         super().__init__(size_x, size_y, size_z, name)
+        if not getattr(self, "unilabos_uuid", ""):
+            self.unilabos_uuid = str(uuid.uuid4())
+        template_name = self.__class__.__name__
+        self._site_expected_occupants: Dict[int, Optional[str]] = {}
         if sites is not None:
-            self._sites: List[Dict[str, Any]] = [dict(s) for s in sites]
+            self._sites = []
+            owner_uuids = {str(site["material_uuid"]) for site in sites if site.get("material_uuid")}
+            template_names = {str(site["template_name"]) for site in sites if site.get("template_name")}
+            if len(owner_uuids) > 1:
+                raise ValueError(f"Deck {name} 的 Sites 包含多个 material_uuid: {sorted(owner_uuids)}")
+            if len(template_names) > 1:
+                raise ValueError(f"Deck {name} 的 Sites 包含多个 template_name: {sorted(template_names)}")
+            if owner_uuids:
+                self.unilabos_uuid = next(iter(owner_uuids))
+            if template_names:
+                template_name = next(iter(template_names))
+            for index, raw_site in enumerate(sites):
+                site = dict(raw_site)
+                legacy_position = site.pop("position", None)
+                if isinstance(legacy_position, dict):
+                    for axis in ("x", "y", "z"):
+                        site.setdefault(f"position_{axis}", legacy_position.get(axis, 0.0))
+                legacy_size = site.pop("size", None)
+                if isinstance(legacy_size, dict):
+                    site.setdefault("width", legacy_size.get("width", 0.0))
+                    site.setdefault("length", legacy_size.get("height", legacy_size.get("length", 0.0)))
+                    site.setdefault("depth", legacy_size.get("depth", 0.0))
+                site.setdefault("uuid", str(uuid.uuid4()))
+                site.setdefault("index", index)
+                site.setdefault("label", f"T{index + 1}")
+                site.setdefault("position_x", 0.0)
+                site.setdefault("position_y", 0.0)
+                site.setdefault("position_z", 0.0)
+                site.setdefault("width", self._DEFAULT_SITE_SIZE["width"])
+                site.setdefault("length", self._DEFAULT_SITE_SIZE["height"])
+                site.setdefault("depth", self._DEFAULT_SITE_SIZE["depth"])
+                self._site_expected_occupants[index] = site.get("occupied_material_uuid") or site.get("occupied_by")
+                self._sites.append(site)
         else:
             self._sites = []
             for i, (x, y, z) in enumerate(self._DEFAULT_SITE_POSITIONS):
                 self._sites.append({
+                    "uuid": str(uuid.uuid4()),
+                    "index": i,
                     "label": f"T{i + 1}",
                     "visible": True,
-                    "position": {"x": x, "y": y, "z": z},
-                    "size": dict(self._DEFAULT_SITE_SIZE),
+                    "position_x": x,
+                    "position_y": y,
+                    "position_z": z,
+                    "width": self._DEFAULT_SITE_SIZE["width"],
+                    "length": self._DEFAULT_SITE_SIZE["height"],
+                    "depth": self._DEFAULT_SITE_SIZE["depth"],
                     "content_type": list(self._DEFAULT_CONTENT_TYPE),
                 })
+        set_plr_template_name(self, template_name)
         # _ordering: label -> None, 用于外部通过 list(keys()).index(site) 将 Tn 转换为 spot index
         self._ordering = collections.OrderedDict(
-            (site["label"], None) for site in self.sites
+            (site["label"], None) for site in self._sites
         )
 
     def _get_site_location(self, idx: int) -> Coordinate:
-        pos = self._sites[idx]["position"]
-        return Coordinate(pos["x"], pos["y"], pos["z"])
+        site = self._sites[idx]
+        return Coordinate(site.get("position_x", 0.0), site.get("position_y", 0.0), site.get("position_z", 0.0))
 
     def _get_site_resource(self, idx: int) -> Optional[Resource]:
         site_loc = self._get_site_location(idx)
@@ -158,7 +222,7 @@ class PRCXI9300Deck(Deck):
         if spot is not None:
             idx = spot
         else:
-            for i, site in enumerate(self.sites):
+            for i, site in enumerate(self._sites):
                 site_loc = self._get_site_location(i)
                 if site.get("label") == resource.name:
                     idx = i
@@ -177,8 +241,11 @@ class PRCXI9300Deck(Deck):
             raise ValueError(f"No available site on deck '{self.name}' for resource '{resource.name}'")
 
         if not reassign and self._get_site_resource(idx) is not None:
-            raise ValueError(f"Site {idx} ('{self.sites[idx]['label']}') is already occupied")
+            raise ValueError(f"Site {idx} ('{self._sites[idx]['label']}') is already occupied")
 
+        expected_occupant = self._site_expected_occupants.get(idx)
+        if expected_occupant and not getattr(resource, "unilabos_uuid", ""):
+            resource.unilabos_uuid = expected_occupant
         loc = self._get_site_location(idx)
         super().assign_child_resource(resource, location=loc, reassign=reassign)
 
