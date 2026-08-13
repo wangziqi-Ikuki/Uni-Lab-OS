@@ -48,12 +48,35 @@ from unilabos.app.scheduler.inventory.material_compat import (
 from unilabos.utils.tracing import install_http_tracing
 
 
+def _normalized_material_source() -> str:
+    """请求时读取 HTTPConfig.material_source 并归一化为三值枚举。
+
+    嵌入模式下启动期 configure_material_startup 已归一并写回；独立微后端进程
+    （create_app）可能拿到原始配置，这里复用同一套别名映射兜底。未知取值回退
+    microbackend（与 HTTPClient._material_sources 对空值的默认一致），保证
+    响应模型的 Literal 恒成立。
+    """
+    from unilabos.config.config import HTTPConfig
+
+    source = str(getattr(HTTPConfig, "material_source", "") or "microbackend").strip().lower()
+    aliases = {"edge": "microbackend", "local": "microbackend", "cloud": "backend", "remote": "backend"}
+    source = aliases.get(source, source)
+    if source not in {"microbackend", "backend", "auto"}:
+        source = "microbackend"
+    return source
+
+
 def create_router(service: InventoryService) -> APIRouter:
     router = APIRouter(prefix="/api/v1/inventory", tags=["inventory"])
 
     @router.get("/health", response_model=InventoryHealthResponse)
     def health() -> InventoryHealthResponse:
-        return {"status": "ok", "edge_id": service.edge_id, "lab_id": service.lab_id}
+        return {
+            "status": "ok",
+            "edge_id": service.edge_id,
+            "lab_id": service.lab_id,
+            "material_source": _normalized_material_source(),
+        }
 
     @router.post(
         "/commands",

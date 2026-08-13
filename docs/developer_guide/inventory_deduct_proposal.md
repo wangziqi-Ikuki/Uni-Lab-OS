@@ -12,7 +12,7 @@
 
 1. 新增三个 inventory 命令走既有 `POST /api/v1/inventory/commands` 信封与幂等机制：`inventory.deduct`（扣量 + 实例化，服务 `unilabos_deduct_resource`）、`inventory.deduct_reagent`（仅扣量、不实例化，服务 `unilabos_deduct_reagent`）、`inventory.deduct_revert`（补偿回补，不做硬删除）。
 2. 交互式扣减**不建 reservation**，直接 `quantity_total/quantity_available` 双减（与 workflow 预留-消费链路平行、互不污染）；账本事件 `lot.deducted` / `lot.deduct_reverted` 经既有 outbox 同步云端（event_id 去重，云端最终一致）。
-3. `material_source=backend` 模式下扣减命令**不可用**（Edge 账本非权威时禁止本地扣减，前端用 `GET /api/v1/inventory/health` 探测）。
+3. `material_source=backend` 模式下扣减命令**不可用**（Edge 账本非权威时禁止本地扣减，前端按 `GET /api/v1/inventory/health` 的 `material_source` 字段探测，见 §5）。
 
 **需老板确认的字段清单**（每项默认值已写入正文，改哪个说一声即可）：
 
@@ -23,7 +23,7 @@
 | C | 与 reservation 的关系 | 独立命令，不隐式建 reservation | §3.① |
 | D | 撤销机制 | `inventory.deduct_revert` 补偿命令 + `revert_of` 审计关联 | §3.③ |
 | E | outbox 事件命名 | `lot.deducted` / `lot.deduct_reverted`（实例复用 `instance.registered` + `origin:"deduct"`） | §2.4 |
-| F | backend 模式可用性 | 不可用（拒绝，不透传） | §5 |
+| F | backend 模式可用性 | 不可用（拒绝，不透传）；探测字段 health.`material_source` 已实现 | §5 |
 | G | payload 是否带 `operator` 展示字段 | 带（REST 路径 actor 被固定为 `edge:local-api`，需要人的归属） | §2.1 |
 
 ---
@@ -176,7 +176,8 @@ outbox 事件沿用 `聚合.动词` 命名（对照既有 `lot.reserved/lot.cons
 - **最终一致**：`lot.deducted` 等事件进既有 outbox，OutboxWorker 批量 `POST /api/v1/edge/sync/events`，云端按 `(edge_id, event_id)` 去重、`aggregate_version` 防乱序（`sync.py:3-9`）。event_type 是自由文本、信封形状不变，云端无需为本提案改接收面（消费新事件类型做云侧账本投影是云端自己的迭代节奏）。
 - **`material_source=backend` 模式 —— 默认：命令不可用（决策点 F）**。
   - 理由（一句话）：该模式下物料权威在云端，Edge 本地扣减会造成双写分歧且无云端扣减 API 可透传（前端同伴已确认不存在）。
-  - 行为：backend 模式部署本就不挂 Edge inventory 路由（`--edge_inventory_db` 空 = 集成关闭，`server.py` 挂载条件），前端请求 404；挂了库但 material_source=backend 的混合配置属错配，handler 不做特判。前端探测：`GET /api/v1/inventory/health` 200 即可用。
+  - 行为：backend 模式部署本就不挂 Edge inventory 路由（`should_start_embedded_material_service` 要求 material_source ∈ {microbackend, auto}，`main.py:335-339`），前端请求 404；挂了库但 material_source=backend 的混合配置属错配，handler 不做特判。
+  - **前端探测（已实现，冻结契约）**：`GET /api/v1/inventory/health` 已带只读字段 `material_source`（枚举 `microbackend | backend | auto`，启动期归一化后的运行时值；别名与未知值端点内兜底归一）。判定规则：**404/不可达 → 扣减控件禁用**（backend 模式或库存集成关闭）；**200 且 `material_source == "backend"` → 禁用 + tooltip**（错配部署防御）；**其余（microbackend/auto）→ 启用**。示例响应：`{"status":"ok","edge_id":"edge-1","lab_id":"lab-1","material_source":"microbackend"}`。刻意不提供 `material_source_effective`：auto 的实际命中源逐次查询才决定（`HTTPClient.material_query` 本地未命中回退 backend），无单一运行时值；且 auto 下 Edge 账本对写路径仍是权威，扣减可用性判定不需要它。
   - 备选：Edge 收单转发云端——无目标 API，不可行；云端补扣减 API 后由前端直连——那是云端产品决策，不在本提案范围。
 
 ## 6. 拍板后实施清单（供排期，非本次交付）

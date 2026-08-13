@@ -429,6 +429,10 @@ class InventoryHealthResponse(WireModel):
     status: Literal["ok"]
     edge_id: str
     lab_id: str
+    # 冻结契约：前端据此在 backend 模式禁用扣减类控件（见
+    # docs/developer_guide/inventory_deduct_proposal.md §5）。取值为启动期
+    # configure_material_startup 归一化后的运行时值。
+    material_source: Literal["microbackend", "backend", "auto"]
 
 
 class ResourceTemplateResponse(WireModel):
