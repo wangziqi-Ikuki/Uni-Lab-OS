@@ -28,6 +28,7 @@ from unilabos.app.model import (
 )
 from unilabos.app.web.utils.host_utils import get_host_node_info
 from unilabos.registry.registry import lab_registry
+from unilabos.resources.resource_tracker import ResourceTreeSet
 from unilabos.utils.type_check import NoAliasDumper
 
 # 创建API路由器
@@ -1226,6 +1227,20 @@ def get_file_browser_data(path: str = ""):
         return Resp(code=RespCode.ErrorInvalidReq, message=f"获取目录信息失败: {str(e)}")
 
 
+def _registry_config_to_dict(data) -> dict:
+    """把 host_node 的注册表配置序列化为 {根节点 id: 嵌套节点字典} 的老接口形状
+
+    历史上 devices_config/resources_config 是 dict_to_nested_dict 产出的
+    {root_id: 嵌套 dict}；5610c28b 起换成 ResourceTreeSet 对象，直接 dict(data)
+    会抛 TypeError: 'ResourceTreeSet' object is not iterable（接口 500）。
+    这里对 ResourceTreeSet 用既有的 get_plr_nested_dict 还原兼容形状，
+    children 仍为 {child_id: 嵌套 dict}。
+    """
+    if isinstance(data, ResourceTreeSet):
+        return {tree.root_node.res_content.id: tree.root_node.get_plr_nested_dict() for tree in data.trees}
+    return dict(data)
+
+
 @api.get("/resources", summary="Resource list", response_model=Resp)
 def get_resources():
     """获取资源列表"""
@@ -1233,7 +1248,7 @@ def get_resources():
     if not isok:
         return Resp(code=RespCode.ErrorHostNotInit, message=str(data))
 
-    return Resp(data=dict(data))
+    return Resp(data=_registry_config_to_dict(data))
 
 
 @api.get("/devices", summary="Device list", response_model=Resp)
@@ -1243,7 +1258,7 @@ def get_devices():
     if not isok:
         return Resp(code=RespCode.ErrorHostNotInit, message=str(data))
 
-    return Resp(data=dict(data))
+    return Resp(data=_registry_config_to_dict(data))
 
 
 @api.get("/online-devices", summary="Online devices list", response_model=Resp)
