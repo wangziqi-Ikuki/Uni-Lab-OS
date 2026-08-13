@@ -289,6 +289,19 @@ class VirtualStirrer:
         return self.data.get("status", "🏠 待机中")
     
     @property
+    @topic_config(
+        # status 联锁示例：operation_mode 报 FAULT 时暂停对本设备的新任务下发，
+        # 白名单恢复动作 stop_stir（最多重试 2 次）。契约见 CONTRACT-status-incidents.md。
+        status_policy={
+            "policy_id": "stirrer_fault_interlock",
+            "when": {"eq": "FAULT"},
+            "clear_when": {"ne": "FAULT"},
+            "scope": "device",
+            "recovery_action": {"action": "stop_stir", "params": {"vessel": "recovery_flush"}},
+            "retry": {"max_attempts": 2, "backoff_seconds": 0.0},
+            "decision_timeout_seconds": 300.0,
+        }
+    )
     def operation_mode(self) -> str:
         return self.data.get("operation_mode", "Idle")
     

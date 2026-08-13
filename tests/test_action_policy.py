@@ -263,6 +263,7 @@ class FakeHostDecisionNode:
     get_pending_action_error_decisions = (
         HostNode.get_pending_action_error_decisions
     )
+    cancel_job = HostNode.cancel_job
 
     def __init__(self):
         import threading
@@ -270,6 +271,8 @@ class FakeHostDecisionNode:
         self.bridge = _DecisionBridge()
         self.bridges = [self.bridge]
         self._goals = {"job-1": object()}
+        self._canceled_jobs = set()
+        self.cancelled_goals = []
         self._pending_action_error_decisions = {}
         self._pending_action_error_decisions_lock = threading.RLock()
         self._error_execution_contexts = {
@@ -311,6 +314,10 @@ class FakeHostDecisionNode:
 
     def send_goal(self, *args, **kwargs):
         self.sent_goals.append((args, kwargs))
+
+    def cancel_goal(self, job_id):
+        self.cancelled_goals.append(job_id)
+        return True
 
     def _finish_error_handled_job(
         self,
@@ -680,30 +687,59 @@ def test_host_decision_validates_identity_and_first_result_wins():
     assert host.finished[0][2]["suc_type"] == SUCCESS_TYPE_SKIP
 
 
-def test_host_retry_limit_fails_closed():
+def test_host_retry_exhausted_hides_retry_and_fails_closed():
+    # 预算耗尽且只剩 retry 选项：不再创建决策点，任务按普通失败落终态
     host = FakeHostDecisionNode()
     host._error_execution_contexts["job-1"]["retry_count"] = 1
+    host._action_value_mappings["device-1"]["run"]["error_policy"] = (
+        normalize_error_policy(
+            {
+                "options": {
+                    "CommunicationError": [{"action": "retry", "label": "重试"}]
+                },
+                "max_retries": 1,
+            }
+        )
+    )
+    assert not host._begin_action_error_decision(
+        _queue_item(),
+        _error_return_info(),
+        {"return_info": "failed"},
+    )
+    assert not host._pending_action_error_decisions
+
+    # 还有其它选项时：决策点创建，但耗尽的 retry 不再展示（yb 语义）
+    host2 = FakeHostDecisionNode()
+    host2._error_execution_contexts["job-1"]["retry_count"] = 1
     decision_id = _begin_pending(
-        host,
+        host2,
         {
             "options": {
                 "CommunicationError": [
-                    {"action": "retry", "label": "重试"}
+                    {"action": "retry", "label": "重试"},
+                    {"action": "abort", "label": "终止"},
                 ]
             },
             "max_retries": 1,
         },
     )
+    report = host2.bridge.reports[-1]
+    assert [option["action"] for option in report["options"]] == ["abort"]
+    assert "最大重试次数" in report["error_message"]
 
-    assert host.handle_action_error_decision(
+    # 提交未展示的 retry 被拒绝（前端只能选 Host 返回的 options）
+    assert not host2.handle_action_error_decision(
         decision_id,
         "job-1",
         {"action": "retry"},
     )
-
-    assert not host.sent_goals
-    assert host.finished[0][1] == "failed"
-    assert "exceeded 1 retries" in host.finished[0][2]["error"]
+    assert host2.handle_action_error_decision(
+        decision_id,
+        "job-1",
+        {"action": "abort"},
+    )
+    assert not host2.sent_goals
+    assert host2.finished[0][1] == "failed"
 
 
 def test_host_dispatches_registered_fallback_action():
@@ -753,3 +789,284 @@ def test_host_rejects_unconfigured_backend_option_without_consuming_pending():
         "job-1",
         {"action": "abort"},
     )
+
+
+# ── P0-3：timeout 默认动作 ∈ options（注册期 + 运行时钳制） ──────────
+
+
+def test_timeout_default_action_must_be_displayed_option():
+    # retry/skip 作为默认动作必须在每个异常类的 options 中
+    with pytest.raises(ValueError, match="default_on_decision_timeout"):
+        normalize_error_policy(
+            {
+                "options": {
+                    "CommunicationError": [{"action": "retry", "label": "重试"}],
+                    "*": [{"action": "abort", "label": "终止"}],
+                },
+                "default_on_decision_timeout": "skip",
+            }
+        )
+    # abort 是无策略时的失败终态，恒许可
+    normalize_error_policy(
+        {
+            "options": {"CommunicationError": [{"action": "retry", "label": "重试"}]},
+            "default_on_decision_timeout": "abort",
+        }
+    )
+    # 声明了对应 option 的 retry 默认动作合法
+    normalize_error_policy(
+        {
+            "options": {"CommunicationError": [{"action": "retry", "label": "重试"}]},
+            "default_on_decision_timeout": "retry",
+        }
+    )
+
+
+def test_runtime_clamps_timeout_default_when_option_hidden():
+    # 注册期合法（retry 在 options），但运行时 retry 被"耗尽隐藏"后，
+    # timeout 默认动作钳制为 abort，绝不执行未展示的动作
+    host = FakeHostDecisionNode()
+    host._error_execution_contexts["job-1"]["retry_count"] = 1
+    decision_id = _begin_pending(
+        host,
+        {
+            "options": {
+                "CommunicationError": [
+                    {"action": "retry", "label": "重试"},
+                    {"action": "abort", "label": "终止"},
+                ]
+            },
+            "max_retries": 1,
+            "default_on_decision_timeout": "retry",
+        },
+    )
+    report = host.bridge.reports[-1]
+    assert [option["action"] for option in report["options"]] == ["abort"]
+    assert report["default_on_decision_timeout"] == "abort"
+
+    host._handle_action_error_decision_timeout(decision_id)
+    assert host.finished[0][1] == "failed"
+    assert not host.sent_goals
+
+
+# ── yb 语义：决策结果（含超时自动决策）上报后端 bridge ──────────────
+
+
+def test_timeout_auto_decision_reported_to_backend_bridge():
+    host = FakeHostDecisionNode()
+    resolved_reports = []
+    host.bridge.publish_job_error_decision_resolved = resolved_reports.append
+    decision_id = _begin_pending(host)
+
+    host._handle_action_error_decision_timeout(decision_id)
+
+    assert resolved_reports, "超时自动决策必须上报后端 bridge"
+    payload = resolved_reports[0]
+    assert payload["decision_id"] == decision_id
+    assert payload["selected_action"] == "abort"
+    assert payload["reason"] == "decision_timeout"
+    assert host.finished[0][1] == "failed"
+
+
+# ── P0-1：cancel 三态闭环（Host 侧） ────────────────────────────────
+
+
+def test_cancel_job_awaiting_decision_produces_single_canceled_terminal():
+    host = FakeHostDecisionNode()
+    decision_id = _begin_pending(host)
+
+    assert host.cancel_job("job-1") == "canceled"
+    # pending 清理 + timer 取消 + 一次 failed 终态
+    assert decision_id not in host._pending_action_error_decisions
+    assert len(host.finished) == 1
+    assert host.finished[0][1] == "failed"
+    assert host.finished[0][2]["error"] == "Job was cancelled"
+    # 取消后不允许再决策（后续 retry 被拒）
+    assert not host.handle_action_error_decision(
+        decision_id, "job-1", {"action": "retry"}
+    )
+    assert not host.sent_goals
+
+
+def test_cancel_job_running_goal_requests_ros_cancel():
+    host = FakeHostDecisionNode()
+    assert host.cancel_job("job-1") == "cancel_requested"
+    assert host.cancelled_goals == ["job-1"]
+    assert "job-1" in host._canceled_jobs
+    # 已请求取消的 job 即使失败也不再进入异常决策
+    assert not host._begin_action_error_decision(
+        _queue_item(),
+        _error_return_info(),
+        {"return_info": "failed"},
+    )
+
+
+def test_cancel_job_retry_in_flight_marks_and_defers():
+    host = FakeHostDecisionNode()
+    host._goals.clear()  # goal response 尚未回调，仅存在重试上下文
+    assert host.cancel_job("job-1") == "cancel_requested"
+    assert "job-1" in host._canceled_jobs
+    assert not host.cancelled_goals  # 等 goal 被接受后再补发 ROS 取消
+
+    assert host.cancel_job("job-unknown") == "not_found"
+
+
+def test_scheduler_cancel_workflow_propagates_to_dispatcher():
+    from unilabos.app.scheduler.models import WorkflowNode, WorkflowSpec
+    from unilabos.app.scheduler.service import EdgeScheduler
+
+    class CancelRecordingDispatcher:
+        def __init__(self):
+            self.dispatched = []
+            self.cancelled = []
+
+        def dispatch(self, payload):
+            self.dispatched.append(payload)
+
+        def cancel_job(self, job_id):
+            self.cancelled.append(job_id)
+
+    dispatcher = CancelRecordingDispatcher()
+    scheduler = EdgeScheduler(dispatcher=dispatcher)
+    scheduler.submit_workflow(
+        WorkflowSpec(
+            workflow_id="wf-cancel",
+            nodes=[
+                WorkflowNode(
+                    id="A",
+                    device_id="dev1",
+                    action_name="run",
+                    action_type="goal",
+                    param={},
+                )
+            ],
+            edges=[],
+        )
+    )
+    assert len(dispatcher.dispatched) == 1
+    job_id = dispatcher.dispatched[0]["job_id"]
+
+    assert scheduler.cancel_workflow("wf-cancel")
+    assert dispatcher.cancelled == [job_id]
+    # 取消后的 workflow 不再推进（后续完成回调是未知 job）
+    result = scheduler.on_job_finished(job_id, False)
+    assert result == {"dispatched": []}
+
+
+def test_backend_cancel_removes_queued_job_and_forwards_running():
+    from unilabos.app.scheduler.backend import JobExecutionBackend
+    from unilabos.app.scheduler.dispatch import build_job_start_payload
+
+    class _CancelHost:
+        def __init__(self):
+            self.sent = []
+            self.cancelled = []
+
+        def send_goal(self, item, *_args, **_kwargs):
+            self.sent.append(item.job_id)
+
+        def cancel_job(self, job_id):
+            self.cancelled.append(job_id)
+            return "cancel_requested"
+
+    fake_host = _CancelHost()
+    backend = JobExecutionBackend(host_node_getter=lambda: fake_host)
+    backend.start()
+    try:
+        for job_id in ("job-a", "job-b"):
+            backend.dispatch(
+                build_job_start_payload(
+                    job_id=job_id,
+                    task_id="task-1",
+                    workflow_id="wf-1",
+                    node_id=job_id,
+                    device_id="dev1",
+                    action_name="run",
+                    action_type="goal",
+                    action_args={},
+                )
+            )
+        assert backend.wait_idle()
+        assert fake_host.sent == ["job-a"]  # job-b 在设备队列排队
+
+        backend.cancel_job("job-b")  # 排队中：直接摘除，不触达 Host
+        backend.cancel_job("job-a")  # 运行中：转发 Host.cancel_job
+        assert backend.wait_idle()
+        assert fake_host.cancelled == ["job-a"]
+        assert backend.device_manager.get_job_info("job-b") is None
+    finally:
+        backend.stop()
+
+
+# ── P0-2：suc:false 合成/透传 error_info ────────────────────────────
+
+
+def test_suc_false_synthesizes_action_result_error():
+    from unilabos.ros.nodes.base_device_node import _coerce_device_error_info
+
+    info = _coerce_device_error_info("run", False, "driver returned False")
+    assert info["exception_type"] == "ActionResultError"
+    assert info["exception_mro"][:2] == ["ActionResultError", "Exception"]
+    assert info["action_name"] == "run"
+    assert "driver returned False" in info["error_message"]
+
+    # dict 失败结果里的 error 文本作为 message
+    info = _coerce_device_error_info(
+        "run", {"success": False, "error": "valve stuck"}, "native failure"
+    )
+    assert info["exception_type"] == "ActionResultError"
+    assert info["error_message"] == "valve stuck"
+
+
+def test_suc_false_passes_through_structured_device_error_info():
+    from unilabos.ros.nodes.base_device_node import _coerce_device_error_info
+
+    info = _coerce_device_error_info(
+        "run",
+        {
+            "success": False,
+            "error_info": {
+                "exception_type": "MotorStallError",
+                "error_message": "stall detected",
+            },
+        },
+        "native failure",
+    )
+    assert info["exception_type"] == "MotorStallError"
+    # 设备自定义异常挂到 ActionResultError 谱系，可被通配策略匹配
+    assert "ActionResultError" in info["exception_mro"]
+    assert info["error_message"] == "stall detected"
+    assert info["action_name"] == "run"
+
+
+def test_suc_false_error_info_routes_through_same_policy():
+    # 合成的 ActionResultError 走与 Python 异常同一套策略匹配
+    host = FakeHostDecisionNode()
+    host._action_value_mappings["device-1"]["run"]["error_policy"] = (
+        normalize_error_policy(
+            {
+                "options": {
+                    "ActionResultError": [
+                        {"action": "retry", "label": "重试"},
+                        {"action": "abort", "label": "终止"},
+                    ]
+                },
+            }
+        )
+    )
+    from unilabos.ros.nodes.base_device_node import _coerce_device_error_info
+
+    return_info = serialize_result_info(
+        "driver returned an unsuccessful native action result: False",
+        False,
+        None,
+        error_info=_coerce_device_error_info("run", False, "native failure"),
+    )
+    assert host._begin_action_error_decision(
+        _queue_item(),
+        return_info,
+        {"return_info": "failed"},
+    )
+    report = host.bridge.reports[-1]
+    assert report["exception_type"] == "ActionResultError"
+    assert [option["action"] for option in report["options"]] == ["retry", "abort"]

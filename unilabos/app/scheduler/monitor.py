@@ -1,4 +1,4 @@
-"""实时监控事件总线：物料 / 设备 / 动作 / 调度四通道。
+"""实时监控事件总线：物料 / 设备 / 动作 / 调度 / 状态联锁五通道。
 
 进程内 pub/sub（零三方依赖）：
 
@@ -17,6 +17,9 @@
 - ``action``：动作执行（job_dispatched / job_finished / job_canceled）
 - ``scheduler``：平台调度（workflow_submitted / reschedule /
   workflow_state）
+- ``status``：设备状态联锁（status_incident_required /
+  status_incident_resolved / status_incident_cleared，契约见
+  CONTRACT-status-incidents.md）
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 from unilabos.utils.tracing import current_trace_ids
 
-CHANNELS = ("material", "device", "action", "scheduler")
+CHANNELS = ("material", "device", "action", "scheduler", "status")
 
 
 class MonitorBus:

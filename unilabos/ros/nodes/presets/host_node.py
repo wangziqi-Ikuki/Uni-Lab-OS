@@ -412,6 +412,10 @@ class HostNode(BaseROS2DeviceNode):
         self._error_execution_contexts: Dict[str, Dict[str, Any]] = {}
         self._pending_action_error_decisions: Dict[str, Dict[str, Any]] = {}
         self._pending_action_error_decisions_lock = threading.RLock()
+        # 已请求取消的 job：抑制后续 retry/fallback/异常决策，终态只产生一次
+        self._canceled_jobs: Set[str] = set()
+        # 设备状态联锁策略（device_id -> {property_name -> normalized status_policy}）
+        self._status_policies: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._online_devices: Set[str] = {f"{self.namespace}/{device_id}"}  # 用于跟踪在线设备
         self._last_discovery_time = 0.0  # 上次设备发现的时间
         self._discovery_lock = threading.Lock()  # 设备发现的互斥锁
@@ -985,6 +989,26 @@ class HostNode(BaseROS2DeviceNode):
         self.devices_instances[device_id] = d
         # noinspection PyProtectedMember
         self._action_value_mappings[device_id] = d._ros_node._action_value_mappings
+        # 状态联锁：扫描驱动类上 @topic_config(status_policy=...) 声明，
+        # 写入 Host 权威副本（StatusIncidentManager 经 resolver 读取）
+        try:
+            from unilabos.registry.status_policy import collect_status_policies
+
+            # noinspection PyProtectedMember
+            driver_instance = getattr(d._ros_node, "driver_instance", None)
+            if driver_instance is not None:
+                policies = collect_status_policies(type(driver_instance))
+                if policies:
+                    self._status_policies[device_id] = policies
+                    self.lab_logger().info(
+                        f"[Host Node] Device {device_id} status policies: "
+                        f"{sorted(policies.keys())}"
+                    )
+        except Exception:  # noqa: BLE001 - 策略扫描失败不阻断设备装配
+            self.lab_logger().warning(
+                f"[Host Node] collect status policies failed for {device_id}: "
+                f"{traceback.format_exc()}"
+            )
         new_action_pairs: List[Tuple[str, str]] = []
         # 仅为建独立 ROS ActionServer 的动作创建 ActionClient：
         # auto-/UniLabJsonCommand 动作无 ROS action server，无法也无需建 ActionClient。
@@ -1340,6 +1364,7 @@ class HostNode(BaseROS2DeviceNode):
         job_id = item.job_id
         self._goals.pop(job_id, None)
         self._error_execution_contexts.pop(job_id, None)
+        self._canceled_jobs.discard(job_id)
         with self._pending_action_error_decisions_lock:
             stale_ids = [
                 decision_id
@@ -1406,6 +1431,9 @@ class HostNode(BaseROS2DeviceNode):
                 break
         if not isinstance(policy, Mapping):
             return False
+        if item.job_id in self._canceled_jobs:
+            # 已取消的 job 不再进入异常决策（不允许 retry/fallback 复活）
+            return False
         exception_mro = raw_error_info.get("exception_mro")
         if not isinstance(exception_mro, list):
             exception_mro = [
@@ -1414,6 +1442,30 @@ class HostNode(BaseROS2DeviceNode):
         options = resolve_error_options_by_names(policy, exception_mro)
         if not options:
             return False
+
+        # 重试预算耗尽（或缺少重试上下文）时不再向前端展示 retry 选项，
+        # 避免用户选择一个必然失败的动作（吸收自 feat/yb-error-handling）。
+        execution_context_probe = self._error_execution_contexts.get(item.job_id)
+        retries_used = int((execution_context_probe or {}).get("retry_count", 0))
+        max_retries_allowed = int(policy.get("max_retries", 3))
+        retry_exhausted = (
+            execution_context_probe is None or retries_used >= max_retries_allowed
+        )
+        exhaustion_note = ""
+        if retry_exhausted and any(
+            option.get("action") == "retry" for option in options
+        ):
+            options = [
+                option for option in options if option.get("action") != "retry"
+            ]
+            if execution_context_probe is None:
+                exhaustion_note = "缺少原动作上下文，无法重试"
+            else:
+                exhaustion_note = (
+                    f"已达到最大重试次数（{retries_used}/{max_retries_allowed}）"
+                )
+            if not options:
+                return False
         error_info = {
             **raw_error_info,
             "options": options,
@@ -1425,6 +1477,25 @@ class HostNode(BaseROS2DeviceNode):
                 policy.get("default_on_decision_timeout", "abort")
             ),
         }
+        # 运行时兜底（P0-3）：timeout 默认动作若已不在本次实际展示的 options 中
+        # （如 retry 被"耗尽隐藏"过滤掉），钳制为 abort，绝不执行未展示的动作。
+        displayed_actions = {str(option.get("action")) for option in options}
+        if (
+            error_info["default_on_decision_timeout"] != "abort"
+            and error_info["default_on_decision_timeout"] not in displayed_actions
+        ):
+            self.lab_logger().warning(
+                f"[Host Node] Job {item.job_id[:8]} timeout 默认动作 "
+                f"{error_info['default_on_decision_timeout']!r} 不在展示 options 中，钳制为 abort"
+            )
+            error_info["default_on_decision_timeout"] = "abort"
+        if exhaustion_note:
+            base_message = str(
+                error_info.get("error_message") or return_info.get("error", "")
+            )
+            error_info["error_message"] = (
+                f"{base_message}\n{exhaustion_note}" if base_message else exhaustion_note
+            )
         decision_target = str(
             getattr(item, "error_decision_target", ERROR_DECISION_TARGET_BACKEND)
         )
@@ -1635,20 +1706,41 @@ class HostNode(BaseROS2DeviceNode):
                 timer.cancel()
 
         item = pending["item"]
-        self._emit_local_action_event(
-            item,
-            "job_error_decision_resolved",
-            {
-                "decision_id": pending["decision_id"],
-                "job_id": pending["job_id"],
-                "task_id": item.task_id,
-                "device_id": item.device_id,
-                "action_name": item.action_name,
-                "selected_action": selected,
-                "reason": str(decision.get("reason") or ""),
-                "resolved_at": time.time(),
-            },
-        )
+        resolved_payload = {
+            "decision_id": pending["decision_id"],
+            "job_id": pending["job_id"],
+            "task_id": item.task_id,
+            "device_id": item.device_id,
+            "action_name": item.action_name,
+            "selected_action": selected,
+            "reason": str(decision.get("reason") or ""),
+            "resolved_at": time.time(),
+        }
+        self._emit_local_action_event(item, "job_error_decision_resolved", resolved_payload)
+        # 云端任务的决策结果（含超时自动决策）也要上报给后端 bridge，
+        # 避免后端只看到 job 终态而不知道是谁/为何做的决策（吸收自 yb 分支语义）。
+        if pending.get("decision_target") == ERROR_DECISION_TARGET_BACKEND:
+            for bridge in self.bridges:
+                publish = getattr(bridge, "publish_job_error_decision_resolved", None)
+                if not callable(publish):
+                    continue
+                try:
+                    publish(resolved_payload)
+                except Exception:  # noqa: BLE001 - 上报失败不阻断决策执行
+                    self.lab_logger().warning(
+                        f"[Host Node] 决策结果上报 bridge 失败: {traceback.format_exc()}"
+                    )
+
+        if pending["job_id"] in self._canceled_jobs:
+            # 决策受理与取消竞态：取消优先，不执行任何恢复动作
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info("Job was cancelled", False, {}),
+                pending["result_data"],
+            )
+            return True
+
         if selected == "abort":
             self._finish_error_handled_job(
                 item,
@@ -1825,6 +1917,10 @@ class HostNode(BaseROS2DeviceNode):
         self.lab_logger().info(f"[Host Node] Goal {action_id} ({item.job_id}) accepted")
         self._publish_job_started(item)
         self._goals[item.job_id] = goal_handle
+        if item.job_id in self._canceled_jobs:
+            # cancel 请求先于 goal 被接受（retry/fallback 在途）：立即补发 ROS 取消，
+            # 终态仍由 get_result_callback 的 STATUS_CANCELED 分支产生一次。
+            self.cancel_goal(item.job_id)
         goal_future = goal_handle.get_result_async()
         goal_future.add_done_callback(
             lambda f: self.get_result_callback(
@@ -1986,6 +2082,84 @@ class HostNode(BaseROS2DeviceNode):
         else:
             self.lab_logger().warning(f"[Host Node] Goal {goal_uuid[:8]} not found in _goals, cannot cancel")
             return False
+
+    def cancel_job(self, job_id: str) -> str:
+        """
+        取消一个 Host 管理中的 job（P0-1 取消闭环的 Host 入口）。
+
+        覆盖三种状态：
+          ① 正在等待异常决策：移除 pending、取消 timer，立即产生 canceled 终态；
+          ② 正常运行中（ROS goal 在 ``_goals``）：发起 ROS 取消，
+             终态由 ``get_result_callback`` 的 STATUS_CANCELED 分支产生一次；
+          ③ retry/fallback 在途（goal response 尚未回调）：标记取消，
+             goal 被接受后立即补发 ROS 取消。
+
+        Returns:
+            "canceled": 已同步产生终态；
+            "cancel_requested": 已标记/发起取消，终态由结果回调异步产生一次；
+            "not_found": Host 不认识该 job。
+        """
+        # ① 等待异常决策的 job（不在 _goals 里）
+        pending_to_cancel = None
+        with self._pending_action_error_decisions_lock:
+            for decision_id, pending in list(self._pending_action_error_decisions.items()):
+                if pending.get("job_id") != job_id or pending.get("resolving"):
+                    continue
+                pending["resolving"] = True
+                self._pending_action_error_decisions.pop(decision_id, None)
+                timer = pending.get("timer")
+                if timer is not None:
+                    timer.cancel()
+                pending_to_cancel = pending
+                break
+        if pending_to_cancel is not None:
+            self._canceled_jobs.add(job_id)
+            item = pending_to_cancel["item"]
+            resolved_payload = {
+                "decision_id": pending_to_cancel["decision_id"],
+                "job_id": job_id,
+                "task_id": item.task_id,
+                "device_id": item.device_id,
+                "action_name": item.action_name,
+                "selected_action": "cancel",
+                "reason": "workflow_canceled",
+                "resolved_at": time.time(),
+            }
+            self._emit_local_action_event(item, "job_error_decision_resolved", resolved_payload)
+            if pending_to_cancel.get("decision_target") == ERROR_DECISION_TARGET_BACKEND:
+                for bridge in self.bridges:
+                    publish = getattr(bridge, "publish_job_error_decision_resolved", None)
+                    if callable(publish):
+                        try:
+                            publish(resolved_payload)
+                        except Exception:  # noqa: BLE001
+                            pass
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info("Job was cancelled", False, {}),
+                pending_to_cancel.get("result_data") or {},
+            )
+            self.lab_logger().info(
+                f"[Host Node] Job {job_id[:8]} cancelled while awaiting error decision"
+            )
+            return "canceled"
+
+        # ② 正常运行中的 ROS goal
+        if job_id in self._goals:
+            self._canceled_jobs.add(job_id)
+            self.cancel_goal(job_id)
+            return "cancel_requested"
+
+        # ③ retry/fallback 已受理但 goal response 尚未回调
+        if job_id in self._error_execution_contexts:
+            self._canceled_jobs.add(job_id)
+            self.lab_logger().info(
+                f"[Host Node] Job {job_id[:8]} cancel deferred until in-flight goal responds"
+            )
+            return "cancel_requested"
+
+        return "not_found"
 
     def _cancel_goal_callback(self, goal_uuid: str, future) -> None:
         """取消目标的回调"""

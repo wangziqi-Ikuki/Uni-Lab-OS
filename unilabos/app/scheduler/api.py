@@ -11,6 +11,8 @@
     POST /api/v1/reschedule                 手动重排（调试用）
     GET  /api/v1/error-decisions            等待人工决策的 action 异常
     POST /api/v1/error-decisions/{decision_id}  提交决策（retry/skip/abort/干预）
+    GET  /api/v1/status-incidents           状态联锁 incident + 调度 hold（契约冻结）
+    POST /api/v1/status-incidents/{incident_id}  提交决策（execute_recovery/resume）
     GET  /api/v1/monitor/events             SSE 实时事件流（四通道监控面板）
     GET  /api/v1/monitor/snapshot           监控一次性快照（面板初始填充）
     GET  /api/v1/device-state               全量设备属性当前值（分设备分组）
@@ -121,11 +123,24 @@ class DeviceStateReportIn(BaseModel):
     properties: Dict[str, Any] = Field(default_factory=dict)
 
 
+class StatusIncidentDecisionIn(BaseModel):
+    """状态联锁决策（契约见 CONTRACT-status-incidents.md §3）。
+
+    action 必须是该 incident 当前 options 之一（execute_recovery / resume）；
+    前端只能选 Host 返回的 options，不能自行拼装动作。
+    """
+
+    action: str = ""
+    option: Optional[Dict[str, Any]] = None
+    reason: str = ""
+
+
 def create_scheduler_router(
     get_scheduler: Callable[[], Optional[EdgeScheduler]],
     get_backend: Optional[Callable[[], Any]] = None,
     get_device_state: Optional[Callable[[], Any]] = None,
     get_history: Optional[Callable[[], Any]] = None,
+    get_status_incidents: Optional[Callable[[], Any]] = None,
     *,
     include_execution_shaped_workflow_routes: bool = True,
 ) -> APIRouter:
@@ -139,6 +154,8 @@ def create_scheduler_router(
     ``get_backend().device_state``，都没有则 device-state 端点 503。
     ``get_history`` 提供 WorkflowHistoryStore；不传时退回调度器内部
     ``_history``，都没有则 history 端点 503。
+    ``get_status_incidents`` 提供 StatusIncidentManager；不传时退回
+    ``get_backend().status_incidents``，都没有则 status-incidents 端点 503。
     """
     router = APIRouter(prefix="/api/v1", tags=["edge-scheduler"])
 
@@ -301,11 +318,22 @@ def create_scheduler_router(
             state = run.get("state", "unknown")
             workflow_states[state] = workflow_states.get(state, 0) + 1
         backend = get_backend() if get_backend is not None else None
+        status_manager = (
+            get_status_incidents() if get_status_incidents is not None else None
+        )
+        if status_manager is None and backend is not None:
+            status_manager = getattr(backend, "status_incidents", None)
         return {
             "now": time.time(),
             "host_ready": bool(backend is not None and backend.host_ready()),
             "pending_error_decisions": (
                 backend.list_error_decisions() if backend is not None else []
+            ),
+            "active_status_incidents": (
+                status_manager.list_incidents() if status_manager is not None else []
+            ),
+            "scheduler_holds": (
+                status_manager.scheduler_holds() if status_manager is not None else []
             ),
             "devices": scheduler.device_status(),
             "scheduler": {
@@ -448,6 +476,20 @@ def create_scheduler_router(
                     )
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # 状态联锁：REST 上报的属性同样参与 status_policy 评估
+        status_manager = (
+            get_status_incidents() if get_status_incidents is not None else None
+        )
+        if status_manager is None and get_backend is not None:
+            backend = get_backend()
+            status_manager = (
+                getattr(backend, "status_incidents", None)
+                if backend is not None
+                else None
+            )
+        if status_manager is not None:
+            for prop, value in body.properties.items():
+                status_manager.observe(body.device_id, prop, value)
         return {"device_id": body.device_id, "changed": changed}
 
     @router.get("/error-decisions")
@@ -472,6 +514,84 @@ def create_scheduler_router(
                 detail=f"decision {decision_id} not pending (resolved / timed out / device gone)",
             )
         return {"decision_id": decision_id, "status": "delivered"}
+
+    # ── 状态联锁（StatusIncident；契约冻结于 CONTRACT-status-incidents.md） ──
+
+    def _status_incidents() -> Any:
+        manager = get_status_incidents() if get_status_incidents is not None else None
+        if manager is None and get_backend is not None:
+            backend = get_backend()
+            manager = (
+                getattr(backend, "status_incidents", None)
+                if backend is not None
+                else None
+            )
+        if manager is None:
+            # 冻结语义：微后端/调度器未装配 → 503（GET 与 POST 一致）
+            raise HTTPException(
+                status_code=503, detail="edge execution backend not enabled"
+            )
+        return manager
+
+    def _status_host_ready() -> bool:
+        backend = get_backend() if get_backend is not None else None
+        return bool(backend is not None and backend.host_ready())
+
+    @router.get("/status-incidents")
+    def list_status_incidents(
+        device_id: str = "", include_terminal: bool = False
+    ) -> Dict[str, Any]:
+        """状态联锁 incident 列表 + 未释放的调度 hold。"""
+        manager = _status_incidents()
+        host_ready = _status_host_ready()
+        if not host_ready:
+            # 冻结语义：Host 启动中 → 200 + host_ready:false + 空数组
+            return {"host_ready": False, "incidents": [], "holds": []}
+        return {
+            "host_ready": True,
+            "incidents": manager.list_incidents(
+                device_id=device_id, include_terminal=include_terminal
+            ),
+            "holds": manager.scheduler_holds(),
+        }
+
+    @router.post("/status-incidents/{incident_id}")
+    def resolve_status_incident(
+        incident_id: str, body: StatusIncidentDecisionIn
+    ) -> Dict[str, Any]:
+        from unilabos.app.scheduler.status_incidents import (
+            RESOLVE_CONFLICT,
+            RESOLVE_INVALID_ACTION,
+            RESOLVE_NOT_FOUND,
+            RESOLVE_OK,
+        )
+
+        manager = _status_incidents()
+        if not _status_host_ready():
+            raise HTTPException(status_code=503, detail="host node not ready")
+        payload: Dict[str, Any] = {"reason": body.reason}
+        if body.option is not None:
+            payload["option"] = body.option
+        if body.action:
+            payload["action"] = body.action
+        code, state = manager.resolve(incident_id, payload)
+        if code == RESOLVE_NOT_FOUND:
+            raise HTTPException(
+                status_code=404,
+                detail=f"incident {incident_id} not found or already terminal",
+            )
+        if code == RESOLVE_CONFLICT:
+            raise HTTPException(
+                status_code=409,
+                detail=f"incident {incident_id} already recovering",
+            )
+        if code == RESOLVE_INVALID_ACTION:
+            raise HTTPException(
+                status_code=422,
+                detail="action not in the options returned by host",
+            )
+        assert code == RESOLVE_OK
+        return {"incident_id": incident_id, "status": "delivered", "state": state}
 
     return router
 

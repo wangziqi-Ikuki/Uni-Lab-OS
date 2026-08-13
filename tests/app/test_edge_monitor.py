@@ -208,7 +208,7 @@ class TestMonitorApi:
         assert snap["scheduler"]["inflight"] == 1
         assert snap["scheduler"]["workflow_states"].get("running") == 1
         assert any(d["status"] == "busy" for d in snap["devices"])
-        assert set(snap["recent"]) == {"material", "device", "action", "scheduler"}
+        assert set(snap["recent"]) == {"material", "device", "action", "scheduler", "status"}
         # create_app 默认接全局 monitor_bus → scheduler 通道应有事件
         types = [e["type"] for e in snap["recent"]["scheduler"]]
         assert "workflow_submitted" in types

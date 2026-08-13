@@ -158,6 +158,9 @@ class EdgeScheduler:
         # 长生命周期根 span：workflow → action/job。只保存上下文/句柄，不保存 payload。
         self._workflow_spans: Dict[str, DetachedSpan] = {}
         self._job_spans: Dict[str, DetachedSpan] = {}
+        # status 联锁 hold：token -> {"scope","device_id","reason"}。
+        # 只暂停「新任务下发」，不打断在跑 job；全部释放才完全恢复。
+        self._dispatch_holds: Dict[str, Dict[str, str]] = {}
 
     def _emit_monitor(self, channel: str, event_type: str, data: Dict[str, Any]) -> None:
         if self._monitor is None:
@@ -178,6 +181,51 @@ class EdgeScheduler:
 
     def set_workflow_state_listener(self, listener: "Callable[[str, str], None]") -> None:
         self._workflow_state_listener = listener
+
+    # ── status 联锁 hold（暂停新任务下发；不打断在跑 job） ─────
+
+    def add_dispatch_hold(
+        self,
+        hold_token: str,
+        scope: str = "device",
+        device_id: str = "",
+        reason: str = "",
+    ) -> None:
+        if scope not in ("device", "global"):
+            raise ValueError(f"unsupported hold scope: {scope!r}")
+        if scope == "device" and not device_id:
+            raise ValueError("device scope hold requires device_id")
+        with self._lock:
+            self._dispatch_holds[hold_token] = {
+                "scope": scope,
+                "device_id": device_id,
+                "reason": reason,
+            }
+        logger.info(
+            "[EdgeScheduler] dispatch hold added: token=%s scope=%s device=%s",
+            hold_token[:8],
+            scope,
+            device_id,
+        )
+
+    def release_dispatch_hold(self, hold_token: str) -> bool:
+        with self._lock:
+            removed = self._dispatch_holds.pop(hold_token, None)
+            if removed is None:
+                return False
+            dispatched = self._reschedule_locked()
+            notifications = self._collect_terminal_notifications()
+        self._fire_notifications(notifications)
+        logger.info(
+            "[EdgeScheduler] dispatch hold released: token=%s, %d job(s) dispatched",
+            hold_token[:8],
+            len(dispatched),
+        )
+        return True
+
+    def dispatch_holds(self) -> Dict[str, Dict[str, str]]:
+        with self._lock:
+            return {token: dict(info) for token, info in self._dispatch_holds.items()}
 
     # ── 触发点 1：任务进来 ────────────────────────────────────
 
@@ -456,6 +504,22 @@ class EdgeScheduler:
         if not ready:
             return []
 
+        # status 联锁 hold：global 直接封锁本轮全部新下发；device 级只封对应设备
+        hold_all = any(
+            hold.get("scope") == "global" for hold in self._dispatch_holds.values()
+        )
+        if hold_all:
+            logger.info(
+                "[EdgeScheduler] dispatch held by %d hold(s), skip this round",
+                len(self._dispatch_holds),
+            )
+            return []
+        held_devices = {
+            hold.get("device_id", "")
+            for hold in self._dispatch_holds.values()
+            if hold.get("scope") == "device" and hold.get("device_id")
+        }
+
         busy = self._busy_keys()
         held_resource_locks = self._held_resource_locks()
         ordered = self._orderer.order(ready, OrderingContext(set(busy)))
@@ -467,6 +531,9 @@ class EdgeScheduler:
             manual_confirm = task.node.is_manual_confirm()
             if not manual_confirm and key in busy:
                 # 设备/动作被占用：本轮跳过，等占用 job 完成的那次重排再下发
+                continue
+            if task.node.device_id in held_devices:
+                # 设备被 status 联锁 hold：暂停对它的新下发（不影响在跑 job）
                 continue
 
             run = self._workflows[task.workflow_id]
@@ -939,6 +1006,18 @@ class EdgeScheduler:
                     self._record_timeline(job, success=False, state="canceled")
             notifications = self._collect_terminal_notifications()
         self._fire_notifications(notifications)
+        # P0-1 取消闭环：通知执行后端/Host 真正终止在途 job（排队中/运行中/
+        # 等待异常决策/retry-fallback 三态都要能取消）。锁外调用，避免与
+        # backend worker 的完成回调互等；重复终态由 Host 侧幂等抑制。
+        canceler = getattr(self._dispatcher, "cancel_job", None)
+        if callable(canceler):
+            for job_id in removed:
+                try:
+                    canceler(job_id)
+                except Exception:  # noqa: BLE001 - 单个 job 取消失败不阻断其余
+                    logger.exception(
+                        "[EdgeScheduler] propagate cancel failed for job %s", job_id[:8]
+                    )
         return True
 
 

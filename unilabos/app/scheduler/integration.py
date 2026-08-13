@@ -418,6 +418,9 @@ def shutdown_edge_services() -> None:
     shutdown_network_services()
     if _backend is not None:
         _backend.stop()
+        status_incidents = getattr(_backend, "status_incidents", None)
+        if status_incidents is not None:
+            status_incidents.close()
         device_state = getattr(_backend, "device_state", None)
         if device_state is not None:
             device_state.close()
