@@ -32,6 +32,33 @@ from unilabos.utils.tracing import inject_trace_context
 
 logger = logging.getLogger(__name__)
 
+class MicrobackendMaterialBridge:
+    """microbackend 物料权威下 HostNode ``resource_tree_add`` 的本地等价入口。
+
+    Backend 物料权威模式经 ``should_attach_legacy_http_bridge`` 挂云端 HTTP client
+    上传资源树并回发新 UUID；microbackend 模式此前没有等价 bridge，Slave 启动注册
+    的 ``resource_tree_add`` 服务收到 "FAILED"（非 JSON）后崩溃。
+
+    本地权威语义与 hostlink backend 的 ``ResourceStore.apply_update`` 一致：
+    Host 即资源身份权威，保留调用方 UUID（恒等映射），真实的本地挂载由
+    ``HostNode._resource_tree_action_add_callback`` 成功分支里的
+    ``physical_setup_graph`` 更新完成，物料库（inventory.db）不因设备资源树
+    注册而隐式写入。
+    """
+
+    def resource_tree_add(
+        self, resources: Any, mount_uuid: str, first_add: bool
+    ) -> dict:
+        return {
+            node.res_content.uuid: node.res_content.uuid
+            for node in resources.all_nodes
+        }
+
+    def resource_edge_add(self, resources: Any) -> None:
+        """资源连接关系本地无需上传；边已在 Host 的 resources_edge_config 内。"""
+        return None
+
+
 # 进程内单例（主进程装配一次，ws_client/api 层共享）
 _scheduler: Optional[EdgeScheduler] = None
 _backend: Optional[JobExecutionBackend] = None
@@ -454,6 +481,7 @@ __all__ = [
     "report_http_inventory_command_result",
     "reset_for_test",
     "shutdown_edge_services",
+    "MicrobackendMaterialBridge",
     "setup_edge_inventory",
     "setup_edge_scheduler",
     "unwrap_cloud_response",

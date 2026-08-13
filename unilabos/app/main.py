@@ -1924,6 +1924,16 @@ def main():
                 "info",
             )
 
+        if material_uses_microbackend:
+            # microbackend 物料权威：给 HostNode 补 resource_tree_add 本地等价
+            # 入口（恒等 UUID），否则 Slave 启动注册的资源树服务返回 "FAILED"
+            # 导致 Slave 端 JSON 解析崩溃（ros2 双进程链路无法建立）。
+            from unilabos.app.scheduler.integration import (
+                MicrobackendMaterialBridge,
+            )
+
+            args_dict["bridges"].append(MicrobackendMaterialBridge())
+
         # Edge 工作流调度器：接收 workflow_start 整图、拆解 DAG、每个 job 完成后重排
         if should_start_edge_scheduler(
             args_dict,
