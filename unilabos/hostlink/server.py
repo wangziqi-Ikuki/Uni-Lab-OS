@@ -481,13 +481,15 @@ class HostLinkServer:
         action = str(message.get("action_type") or "")
         handler = self.handlers.get(action)
         if handler is None:
-            return new_response(request_id, False, error=f"unknown action: {action}")
+            return new_response(
+                request_id, False, error=f"unknown action_type: {action}"
+            )
         raw_data = message.get("data")
         data = raw_data if isinstance(raw_data, dict) else {}
         if action in (ActionType.PING, ActionType.HELLO):
             # 心跳/握手高频且无业务语义，不产生 trace span。
             try:
-                peer = self._touch_peer(peer_key, action, data)
+                peer = self._touch_peer(peer_key, action, data, version=message.get("v"))
                 return new_response(request_id, True, handler(data, peer))
             except Exception as exc:  # noqa: BLE001 - protocol boundary
                 logger.warning(f"[HostLink] {action} from {peer_key} failed: {exc}")
@@ -504,7 +506,7 @@ class HostLinkServer:
             },
         ):
             try:
-                peer = self._touch_peer(peer_key, action, data)
+                peer = self._touch_peer(peer_key, action, data, version=message.get("v"))
                 result = handler(data, peer)
             except Exception as exc:  # noqa: BLE001 - protocol boundary
                 record_exception(exc)
@@ -515,11 +517,21 @@ class HostLinkServer:
             inject_trace_context(response)
             return response
 
+    def touch_peer(
+        self, peer_key: str, action: str, message: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Refresh a logical peer from an envelope; hello binds the stable node ID."""
+
+        raw_data = message.get("data") or {}
+        data = raw_data if isinstance(raw_data, dict) else {}
+        return self._touch_peer(peer_key, action, data, version=message.get("v"))
+
     def _touch_peer(
         self,
         peer_key: str,
         action: str,
         data: Dict[str, Any],
+        version: Any = None,
     ) -> Dict[str, Any]:
         now = time.time()
         with self._peers_lock:
@@ -571,7 +583,7 @@ class HostLinkServer:
                         "role": str(data.get("role") or "slave"),
                         "device_ids": device_ids,
                         "devices": devices,
-                        "protocol_version": data.get("protocol_version"),
+                        "protocol_version": data.get("protocol_version", version),
                         "capabilities": [
                             str(item)
                             for item in data.get("capabilities") or []
@@ -581,6 +593,10 @@ class HostLinkServer:
                 )
             else:
                 node_id = known_node or peer_key
+                if known_node is None:
+                    # Pre-hello 请求会创建临时 addr 记录；登记该连接身份，
+                    # 让随后的 hello 能发现并迁移这条临时记录。
+                    self._connection_nodes[peer_key] = node_id
                 peer = self._peers.setdefault(
                     node_id,
                     {
@@ -589,7 +605,7 @@ class HostLinkServer:
                         "machine_name": "",
                         "role": "",
                         "device_ids": [],
-                        "protocol_version": data.get("protocol_version"),
+                        "protocol_version": data.get("protocol_version", version),
                         "capabilities": [],
                         "connected_at": now,
                     },
