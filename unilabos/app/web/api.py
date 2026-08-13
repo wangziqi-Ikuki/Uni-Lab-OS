@@ -11,6 +11,7 @@ import yaml
 
 from unilabos.app.web.controller import (
     devices,
+    resources,
     job_add,
     job_info,
     get_online_devices,
@@ -1243,8 +1244,8 @@ def _registry_config_to_dict(data) -> dict:
 
 @api.get("/resources", summary="Resource list", response_model=Resp)
 def get_resources():
-    """获取资源列表"""
-    isok, data = devices()
+    """获取资源列表（此前误用 devices()，导致返回设备树而非资源树）"""
+    isok, data = resources()
     if not isok:
         return Resp(code=RespCode.ErrorHostNotInit, message=str(data))
 

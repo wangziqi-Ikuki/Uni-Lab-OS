@@ -141,6 +141,19 @@ def devices() -> Tuple[bool, Any]:
     return True, host_node.devices_config
 
 
+def resources() -> Tuple[bool, Any]:
+    """获取资源配置（含 host 树在内的完整 ResourceTreeSet）
+
+    Returns:
+        Tuple[bool, Any]: (是否成功, 资源配置或错误信息)
+    """
+    host_node = HostNode.get_instance(0)
+    if host_node is None:
+        return False, "Host node not initialized"
+
+    return True, host_node.resources_config
+
+
 def job_info(job_id: str, remove_after_read: bool = True) -> JobData:
     """获取任务信息
 

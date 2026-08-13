@@ -111,6 +111,42 @@ def test_get_resources_returns_nested_registry_dict(client: TestClient) -> None:
     _assert_registry_shape(resp.json())
 
 
+def test_get_resources_reads_resources_config_not_devices(monkeypatch) -> None:
+    """GET /api/v1/resources 必须读 resources_config（此前误调 devices()）。
+
+    两棵树不同时，/resources 返回资源树、/devices 返回设备树，互不串。
+    """
+    from unilabos.app.web.api import api as web_api
+
+    host = _FakeHostNode(_make_tree_set())
+    host.resources_config = ResourceTreeSet.from_raw_dict_list(
+        [
+            {
+                "id": "mock_root_resource",
+                "uuid": "33333333-3333-3333-3333-333333333333",
+                "name": "mock_root_resource",
+                "parent": None,
+                "type": "container",
+                "class": "mock_container_class",
+                "position": {"x": 0, "y": 0, "z": 0},
+                "config": {},
+                "data": {},
+            }
+        ]
+    )
+    monkeypatch.setattr(HostNode, "get_instance", classmethod(lambda cls, timeout=None: host))
+
+    app = FastAPI()
+    app.include_router(web_api, prefix="/api/v1")
+    client = TestClient(app)
+
+    resources_data = client.get("/api/v1/resources").json()["data"]
+    devices_data = client.get("/api/v1/devices").json()["data"]
+    assert set(resources_data.keys()) == {"mock_root_resource"}
+    assert resources_data["mock_root_resource"]["type"] == "container"
+    assert set(devices_data.keys()) == {"mock_host_device"}
+
+
 def test_get_devices_host_not_initialized(monkeypatch) -> None:
     """Host 未初始化时保持既有 ErrorHostNotInit 语义（不 500）。"""
     from unilabos.app.web.api import api as web_api
