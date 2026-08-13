@@ -10,10 +10,15 @@ DDL 逐字做成一样。
 
 当前结果：
 
-1. Edge `inventory.db` 已升级到 v7：六张 Backend 共享资源表、`material.type`、Site 稳定 UUID、
-   Site `content_type` 动态准入规则、
-   Handle、Material parent、初始状态历史和四个旧兼容 View 均已落地；碰撞的旧 Edge-local v5
-   也有保留实例类型的迁移路径。
+1. Edge `inventory.db` 已升级到 v8：v7 落地的六张 Backend 共享资源表、`material.type`、
+   Site 稳定 UUID、Site `content_type` 动态准入规则、
+   Handle、Material parent、初始状态历史和四个旧兼容 View 之上，v8 给 `site` 表补齐
+   ResourceSite v1 字段列（`site_index`(JSON 编码，从 `sort_order` 回填)、`visible`、
+   `rotation_x/y/z`、`parent_link`、`template_name`），HostNode 物料查询输出统一为严格
+   ResourceSite v1（无嵌套 `position/size/rotation`、无 `occupied_by`）；碰撞的旧
+   Edge-local v5 也有保留实例类型的迁移路径。三库表所有权的机器可读清单固化在
+   `unilabos/storage/table_contracts.py`（详见
+   [microbackend_implementation_spec.md](microbackend_implementation_spec.md)）。
 2. Backend `main@d552078`、候选 `feat/workflow@d123ce0` 及 Site 动态准入提交 `e66b0348` 已按源码
    逐项复核。Edge 已对齐候选的
    Material/Site CRUD 与序列化语义；`published_workflow_contract` 保持 Backend-only，不复制表、
