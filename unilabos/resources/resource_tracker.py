@@ -580,6 +580,20 @@ RESOURCE_ROOT_FIELDS: tuple[str, ...] = tuple(
 PLR_CONFIG_ROOT_KEYS = ("barcode", "barcode_symbology", "template_name", "sites")
 
 
+def _json_canonical(value: Any) -> Any:
+    """把 tuple 等内存形态规范成 JSON 等价形态（tuple→list，递归）。
+
+    根字段液体状态既可能来自 JSON（list）也可能来自内存 PLR 序列化
+    （tuple）。VolumeTracker fork 的 ``load_state`` 以 list 判定条目形状，
+    统一规范化后两条来路行为一致。
+    """
+    if isinstance(value, (list, tuple)):
+        return [_json_canonical(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _json_canonical(item) for key, item in value.items()}
+    return value
+
+
 def assemble_tracker_state(resource: ResourceDict) -> Dict[str, Any]:
     """将根级 VolumeTracker 字段组装回 PLR ``serialize_state`` 结构。"""
 
@@ -587,7 +601,7 @@ def assemble_tracker_state(resource: ResourceDict) -> Dict[str, Any]:
     for state_key in TRACKER_STATE_KEYS:
         root_value = getattr(resource, state_key)
         if root_value is not None:
-            state[state_key] = copy.deepcopy(root_value)
+            state[state_key] = _json_canonical(root_value)
     return state
 
 

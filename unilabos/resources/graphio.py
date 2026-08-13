@@ -656,6 +656,8 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
         if len(uuids) == 1
     }
 
+    from pylabrobot.utils.object_parsing import find_subclass
+
     def tracker_state(resource_dict: dict) -> dict:
         """兼容根字段新形态和 data 内旧形态，组装 PLR state。"""
 

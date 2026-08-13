@@ -58,12 +58,44 @@ SITES = [
 ]
 
 
+def expected_v1_site(material_uuid, *, uuid="site-uuid-a1", template_name="container", index=3, label="A1"):
+    """SITES[0]（legacy 形态）经 v1 迁移后的规范 Site dump。"""
+    return {
+        "schema_version": 1,
+        "uuid": uuid,
+        "template_name": template_name,
+        "material_uuid": material_uuid,
+        "index": index,
+        "label": label,
+        "visible": True,
+        "occupied_material_uuid": None,
+        "position_x": 1.0,
+        "position_y": 2.0,
+        "position_z": 3.0,
+        "width": 10.0,
+        "length": 11.0,
+        "depth": 12.0,
+        "rotation_x": 0.0,
+        "rotation_y": 0.0,
+        "rotation_z": 0.0,
+        "content_type": ["container"],
+        "allowed_resource_template_uuids": [],
+        "parent_link": "",
+        "description": "",
+        "meta_data": {},
+    }
+
+
+def dump_sites(sites):
+    return [site.model_dump() if hasattr(site, "model_dump") else dict(site) for site in sites]
+
+
 class TestFunnelPromotion:
     def test_promotes_sites_from_config_to_root(self):
         res = ResourceDictInstance.get_resource_instance_from_dict(
             make_content(config={"size_x": 10, "sites": json.loads(json.dumps(SITES))})
         ).res_content
-        assert res.sites == SITES
+        assert dump_sites(res.sites) == [expected_v1_site(res.uuid)]
         assert "sites" not in res.config
 
     def test_root_sites_win_over_config(self):
@@ -71,7 +103,7 @@ class TestFunnelPromotion:
         res = ResourceDictInstance.get_resource_instance_from_dict(
             make_content(config={"sites": SITES}, sites=root_sites)
         ).res_content
-        assert res.sites == root_sites
+        assert dump_sites(res.sites) == [expected_v1_site(res.uuid, uuid="root-site-uuid")]
         assert "sites" not in res.config
 
     def test_empty_sites_is_distinct_from_no_sites(self):
@@ -88,12 +120,12 @@ class TestFunnelPromotion:
             make_content(config={"sites": [legacy_site]})
         ).res_content
         assert first.sites is not None
-        assert first.sites[0]["uuid"]
-        assert first.sites[0]["index"] == 0
+        assert first.sites[0].uuid
+        assert first.sites[0].index == 0
 
         dumped = json.loads(json.dumps(first.model_dump(by_alias=True)))
         second = ResourceDictInstance.get_resource_instance_from_dict(dumped).res_content
-        assert second.sites == first.sites
+        assert dump_sites(second.sites) == dump_sites(first.sites)
 
     def test_promotes_tracker_state_to_root(self):
         instance = ResourceDictInstance.get_resource_instance_from_dict(make_content(data=dict(TRACKER_STATE)))
@@ -187,7 +219,7 @@ class TestAssemble:
             make_content(config={"sites": json.loads(json.dumps(SITES))})
         )
         nested = instance.get_plr_nested_dict()
-        assert nested["sites"] == SITES
+        assert dump_sites(nested["sites"]) == [expected_v1_site(instance.res_content.uuid)]
         assert "sites" not in nested["config"]
 
 
@@ -224,7 +256,7 @@ class TestRootFieldContract:
         assert not leaked, f"根键被搬进 config：{leaked}"
         assert res.liquids == TRACKER_STATE["liquids"]
         assert res.barcode == "BC-9"
-        assert res.sites == SITES
+        assert dump_sites(res.sites) == [expected_v1_site(res.uuid)]
 
 
 class TestGraphWhitelist:
@@ -246,7 +278,7 @@ class TestGraphWhitelist:
         assert res.liquid_history == [["water", 30.0]]
         assert res.unknown_counter == 0
         assert res.barcode == "BC-1"
-        assert res.sites == SITES
+        assert dump_sites(res.sites) == [expected_v1_site(res.uuid)]
         assert "sites" not in res.config
         for state_key in TRACKER_STATE_KEYS:
             assert state_key not in res.config
@@ -291,7 +323,7 @@ class TestRosMsgConversion:
         assert res.liquid_history == [["water", 50.0], [None, -20.0]]
         assert res.unknown_counter == 0
         assert res.barcode == "BC-1"
-        assert res.sites == SITES
+        assert dump_sites(res.sites) == [expected_v1_site(res.uuid)]
         assert "sites" not in res.config
 
     def test_legacy_form_untouched(self):
@@ -359,24 +391,26 @@ class TestPlrRoundTrip:
         tree_set = ResourceTreeSet.from_plr_resources([carrier])
         root = tree_set.trees[0].root_node.res_content
         assert root.sites is not None
-        assert root.sites[0]["uuid"] == "site-holder-uuid-a1"
-        assert root.sites[0]["index"] == 3
-        assert root.sites[0]["label"] == "carrier_site_A1"
+        assert root.sites[0].uuid == "site-holder-uuid-a1"
+        assert root.sites[0].index == 3
+        assert root.sites[0].label == "carrier_site_A1"
         assert "sites" not in root.config
 
         wire = json.loads(json.dumps([n.res_content.model_dump(by_alias=True) for n in tree_set.all_nodes]))
         restored = ResourceTreeSet.from_raw_dict_list(wire).to_plr_resources(skip_devices=False)[0]
         assert list(restored.sites) == [3]
-        assert restored.sites[3].unilabos_uuid == "site-holder-uuid-a1"
+        assert restored.sites[3].unilabos_site_uuid == "site-holder-uuid-a1"
 
         second_root = ResourceTreeSet.from_plr_resources([restored]).trees[0].root_node.res_content
-        assert second_root.sites == root.sites
+        assert dump_sites(second_root.sites) == dump_sites(root.sites)
 
-    def test_itemized_carrier_serialization_keeps_site_uuid(self):
+    def test_itemized_carrier_site_identity_survives_extract(self):
+        """v1 契约：原生 serialize 不携带身份，身份由 sidecar（unilabos_extra）承载。"""
         pytest.importorskip("pylabrobot")
         from pylabrobot.resources import Coordinate, ResourceHolder
 
         from unilabos.resources.itemized_carrier import ItemizedCarrier
+        from unilabos.resources.resource_tracker import extract_plr_sites
 
         placeholder = ResourceHolder(name="itemized_A1", size_x=10, size_y=11, size_z=12)
         placeholder.location = Coordinate(1, 2, 3)
@@ -387,12 +421,15 @@ class TestPlrRoundTrip:
             size_z=20,
             sites={"A1": placeholder},
         )
-        first = carrier.serialize()["sites"]
-        assert first[0]["uuid"]
-        assert first[0]["index"] == 0
+        native = carrier.serialize()["sites"]
+        # 原生形态只保留几何/占用字段，身份字段不进 serialize
+        assert "uuid" not in native[0]
 
-        restored = ItemizedCarrier.deserialize(carrier.serialize(), allow_marshal=True)
-        assert restored.serialize()["sites"][0]["uuid"] == first[0]["uuid"]
+        first = extract_plr_sites(carrier, carrier.serialize())
+        assert first is not None and first[0].uuid
+        # 再次抽取时身份稳定（uuid 已注入 sidecar）
+        second = extract_plr_sites(carrier, carrier.serialize())
+        assert second[0].uuid == first[0].uuid
 
     def test_non_itemized_plr_site_list_round_trip(self):
         """PRCXI9300Deck 也是 sites[] 协议源，但不继承 ItemizedCarrier。"""
@@ -404,12 +441,12 @@ class TestPlrRoundTrip:
         first_set = ResourceTreeSet.from_plr_resources([deck])
         first_sites = first_set.trees[0].root_node.res_content.sites
         assert first_sites is not None and len(first_sites) == 16
-        assert all(site["uuid"] for site in first_sites)
+        assert all(site.uuid for site in first_sites)
 
         wire = json.loads(json.dumps([n.res_content.model_dump(by_alias=True) for n in first_set.all_nodes]))
         restored = ResourceTreeSet.from_raw_dict_list(wire).to_plr_resources(skip_devices=False)[0]
         second_sites = ResourceTreeSet.from_plr_resources([restored]).trees[0].root_node.res_content.sites
-        assert second_sites == first_sites
+        assert dump_sites(second_sites) == dump_sites(first_sites)
 
 
 class TestLegacyGraphioRoundTrip:
