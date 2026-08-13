@@ -510,6 +510,11 @@ def get_action_schema(device_id: str, action_name: str) -> Tuple[bool, Dict[str,
                     result["schema"] = mapping.get("schema")
                     result["goal_default"] = mapping.get("goal_default")
                     result["action_type"] = str(mapping.get("type", ""))
+                    # 与注册表路径（方法2）保持同一响应契约：运行时映射本就来自
+                    # 注册表 action_value_mappings，缺这两个键会让前端专用控件
+                    # （物料/设备/模板下拉等）在真机模式下降级为普通输入框。
+                    result["handles"] = mapping.get("handles", {})
+                    result["placeholder_keys"] = mapping.get("placeholder_keys", {})
 
         # 方法2: 从 lab_registry 获取注册表信息（如果运行时没有）
         if result["schema"] is None and lab_registry:
