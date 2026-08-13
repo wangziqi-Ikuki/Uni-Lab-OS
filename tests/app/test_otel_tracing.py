@@ -525,59 +525,6 @@ def test_job_backend_restores_dispatch_context_in_worker(recorder):
         backend.stop()
 
 
-def test_action_retry_and_skip_emit_decision_events(recorder):
-    from unilabos.ros.nodes.base_device_node import BaseROS2DeviceNode
-
-    class DecisionNode:
-        device_id = "device-t"
-
-        def __init__(self, action: str):
-            self.action = action
-
-        async def _request_action_error_decision(self, *_args, **_kwargs):
-            return {"action": self.action}
-
-    async def successful_retry():
-        return {"ok": True}
-
-    policy = {
-        "max_retries": 2,
-        "decision_timeout_seconds": 1,
-        "default_on_decision_timeout": "abort",
-        "options": {
-            "ValueError": [{"action": "retry"}, {"action": "skip"}],
-        },
-    }
-    with tracing.span("action.execute") as action_span:
-        retried = asyncio.run(
-            BaseROS2DeviceNode._resolve_action_exception(
-                DecisionNode("retry"),
-                ValueError("transient"),
-                successful_retry,
-                "run",
-                {"job_id": "job-t", "task_id": "task-t"},
-                policy,
-            )
-        )
-        skipped = asyncio.run(
-            BaseROS2DeviceNode._resolve_action_exception(
-                DecisionNode("skip"),
-                ValueError("bad sample"),
-                successful_retry,
-                "run",
-                {"job_id": "job-s", "task_id": "task-s"},
-                policy,
-            )
-        )
-
-    event_names = [name for name, _attributes in action_span.events]
-    assert retried.value == {"ok": True}
-    assert skipped.suc_type == "skip"
-    assert "action.retry" in event_names
-    assert "action.retry.succeeded" in event_names
-    assert "action.skipped" in event_names
-
-
 def test_ros_async_driver_preserves_submit_context_and_runs_once(
     recorder, monkeypatch
 ):

@@ -39,11 +39,7 @@ from unilabos_msgs.srv._serial_command import SerialCommand_Request, SerialComma
 from unilabos.config.config import BasicConfig, HOST_NODE_REGISTRY_NAME
 from unilabos.registry.decorators import get_topic_config
 from unilabos.registry.action_policy import (
-    ActionDecisionOutcome,
     SUCCESS_TYPE_NORMAL,
-    SUCCESS_TYPE_OPERATOR_INTERVENTION,
-    SUCCESS_TYPE_SKIP,
-    resolve_error_options,
 )
 from unilabos.registry.placeholder_type import ResourceSlotRawInput
 from unilabos.utils.decorator import get_all_subscriptions
@@ -142,6 +138,58 @@ def _native_driver_result_failed(
     if value is False:
         return True
     return isinstance(value, dict) and value.get("success") is False
+
+
+def _coerce_device_error_info(
+    action_name: str, raw_result: Any, error_text: Any
+) -> Dict[str, Any]:
+    """suc:false（非 Python 异常）失败路径的 ``error_info`` 归一化（P0-2）。
+
+    - 设备返回了结构化 ``error_info``（dict 且含 exception_type）→ 透传，
+      并补齐缺失的 mro/message，保证 Host 策略匹配可用；
+    - 未返回 → 合成 ``ActionResultError``，让 suc:false 与 Python 异常
+      走同一套 error_policy 解析。
+    """
+
+    error_text = str(error_text or "")
+    provided: Optional[Dict[str, Any]] = None
+    if isinstance(raw_result, dict):
+        candidate = raw_result.get("error_info")
+        if isinstance(candidate, dict) and candidate.get("exception_type"):
+            provided = dict(candidate)
+    if provided is not None:
+        exception_type = str(provided["exception_type"])
+        provided.setdefault("action_name", action_name)
+        mro = provided.get("exception_mro")
+        if not isinstance(mro, list) or not mro:
+            # 设备自定义异常名挂到 ActionResultError 谱系下，
+            # 既能按具体名匹配，也能被 ActionResultError/Exception 通配
+            provided["exception_mro"] = [
+                exception_type,
+                "ActionResultError",
+                "Exception",
+                "BaseException",
+            ]
+        else:
+            provided["exception_mro"] = [str(name) for name in mro]
+        provided.setdefault("error_message", error_text)
+        provided.setdefault("traceback", error_text)
+        return provided
+
+    message = error_text
+    if isinstance(raw_result, dict):
+        for key in ("error", "message", "reason"):
+            candidate_message = raw_result.get(key)
+            if isinstance(candidate_message, str) and candidate_message:
+                message = candidate_message
+                break
+    return {
+        "action_name": action_name,
+        "exception_type": "ActionResultError",
+        "exception_mro": ["ActionResultError", "Exception", "BaseException"],
+        "error_message": message,
+        "traceback": error_text,
+    }
 
 
 class RclpyAsyncMutex:
@@ -532,8 +580,6 @@ class BaseROS2DeviceNode(Node, Generic[T]):
         self._job_contexts: Dict[str, Dict[str, Any]] = {}
         self._job_contexts_lock = threading.Lock()
         # decision_id -> {event, decision, job_id}。服务端审批结果按 decision_id 精确唤醒。
-        self._pending_action_error_decisions: Dict[str, Dict[str, Any]] = {}
-        self._pending_action_error_decisions_lock = threading.Lock()
 
         # 创建线程池执行器
         self._executor = ThreadPoolExecutor(
@@ -2245,259 +2291,6 @@ class BaseROS2DeviceNode(Node, Generic[T]):
 
         return False
 
-    def _get_communication_client(self):
-        from unilabos.app.communication import CommunicationClientFactory
-
-        return CommunicationClientFactory.get_client()
-
-    def _publish_error_decision_report(self, report: Dict[str, Any]) -> bool:
-        """把异常决策请求送到任一可用的决策通道。
-
-        优先云端通信客户端（WS）；失败时回退 HostNode.bridges 中实现了
-        ``publish_job_error_decision_required`` 的桥（本地模式下是
-        JobExecutionBackend，经调度器 REST/前端人工决策）。
-        """
-        try:
-            client = self._get_communication_client()
-            if (
-                client is not None
-                and hasattr(client, "publish_job_error_decision_required")
-                and client.publish_job_error_decision_required(report)
-            ):
-                return True
-        except Exception:  # noqa: BLE001 - 通道逐个尝试，单通道失败不终止
-            self.lab_logger().warning(f"云端异常决策通道不可用\n{traceback.format_exc()}")
-
-        try:
-            from unilabos.ros.nodes.presets.host_node import HostNode
-
-            host = HostNode.get_instance(0)
-            for bridge in getattr(host, "bridges", None) or []:
-                publish = getattr(bridge, "publish_job_error_decision_required", None)
-                if callable(publish):
-                    try:
-                        if publish(report):
-                            return True
-                    except Exception:  # noqa: BLE001
-                        self.lab_logger().warning(
-                            f"bridge 异常决策通道失败: {bridge!r}\n{traceback.format_exc()}"
-                        )
-        except Exception:  # noqa: BLE001 - HostNode 不可用（独立测试等）
-            pass
-        return False
-
-    async def _request_action_error_decision(
-        self,
-        exc: BaseException,
-        action_name: str,
-        context: Dict[str, Any],
-        options: List[Dict[str, Any]],
-        timeout_seconds: float,
-        default_on_timeout: str,
-    ) -> Dict[str, Any]:
-        """Report a matched exception and asynchronously wait for backend approval."""
-
-        decision_id = str(uuid.uuid4())
-        pending = {
-            "event": threading.Event(),
-            "decision": None,
-            "job_id": context.get("job_id", ""),
-        }
-        with self._pending_action_error_decisions_lock:
-            self._pending_action_error_decisions[decision_id] = pending
-
-        report = {
-            "decision_id": decision_id,
-            "device_id": self.device_id,
-            "device_uuid": self.uuid,
-            "action_name": action_name,
-            "task_id": context.get("task_id", ""),
-            "job_id": context.get("job_id", ""),
-            "exception_type": type(exc).__name__,
-            "error_message": str(exc),
-            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
-            "options": options,
-            "require_confirmation": True,
-        }
-        inject_trace_context(report)
-        add_event(
-            "action.decision.requested",
-            {
-                "action.decision.id": decision_id,
-                "workflow.job.uuid": context.get("job_id", ""),
-                "device.name": self.device_id,
-                "action.name": action_name,
-                "exception.type": type(exc).__name__,
-            },
-        )
-        sent = self._publish_error_decision_report(report)
-        if not sent:
-            with self._pending_action_error_decisions_lock:
-                self._pending_action_error_decisions.pop(decision_id, None)
-            raise exc
-
-        deadline = time.monotonic() + timeout_seconds
-        try:
-            while not pending["event"].is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    add_event(
-                        "action.decision.timeout",
-                        {
-                            "action.decision.id": decision_id,
-                            "action.decision.default": default_on_timeout,
-                        },
-                    )
-                    return {
-                        "decision_id": decision_id,
-                        "job_id": context.get("job_id", ""),
-                        "action": default_on_timeout,
-                        "reason": "decision_timeout",
-                    }
-                await self.sleep(min(0.1, remaining))
-            return dict(pending["decision"] or {})
-        finally:
-            with self._pending_action_error_decisions_lock:
-                self._pending_action_error_decisions.pop(decision_id, None)
-
-    @staticmethod
-    def _approved_result_value(decision: Dict[str, Any]) -> Any:
-        """Extract the server-side fallback action result returned after approval."""
-
-        if "result" in decision:
-            result = decision["result"]
-        elif "return_value" in decision:
-            result = decision["return_value"]
-        else:
-            raise RuntimeError("operator intervention response missing result")
-        if isinstance(result, dict) and "suc" in result:
-            if not result.get("suc"):
-                raise RuntimeError(result.get("error") or "operator intervention action failed")
-            return result.get("return_value")
-        return result
-
-    async def _resolve_action_exception(
-        self,
-        initial_exc: BaseException,
-        retry_action,
-        action_name: str,
-        context: Dict[str, Any],
-        policy: Dict[str, Any],
-    ) -> ActionDecisionOutcome:
-        """Resolve an action exception through retry, skip, or operator intervention."""
-
-        exc = initial_exc
-        retries = 0
-        max_retries = int(policy.get("max_retries", 3))
-        timeout_seconds = float(policy.get("decision_timeout_seconds", 300.0))
-        default_on_timeout = str(policy.get("default_on_decision_timeout", "abort"))
-        add_event(
-            "exception",
-            {
-                "exception.type": type(initial_exc).__name__,
-                "exception.message": str(initial_exc),
-                "exception.stacktrace": "".join(
-                    traceback.format_exception(
-                        type(initial_exc),
-                        initial_exc,
-                        initial_exc.__traceback__,
-                    )
-                ),
-                "exception.escaped": False,
-            },
-        )
-        while True:
-            options = resolve_error_options(policy, exc)
-            if not options:
-                raise exc
-            decision = await self._request_action_error_decision(
-                exc,
-                action_name,
-                context,
-                options,
-                timeout_seconds,
-                default_on_timeout,
-            )
-            selected_option = decision.get("option")
-            if isinstance(selected_option, dict):
-                selected = str(selected_option.get("action") or "abort")
-                if "result" not in decision and "result" in selected_option:
-                    decision["result"] = selected_option["result"]
-            else:
-                selected = str(decision.get("action") or selected_option or "abort")
-            allowed_actions = {str(option.get("action")) for option in options}
-            if selected not in allowed_actions and decision.get("reason") != "decision_timeout":
-                raise RuntimeError(f"backend returned unconfigured error option: {selected}")
-
-            if selected == "retry":
-                if retries >= max_retries:
-                    raise RuntimeError(f"action {action_name} exceeded {max_retries} retries") from exc
-                retries += 1
-                add_event(
-                    "action.retry",
-                    {
-                        "action.name": action_name,
-                        "action.retry.count": retries,
-                        "action.retry.max": max_retries,
-                    },
-                )
-                try:
-                    result = await retry_action()
-                    add_event(
-                        "action.retry.succeeded",
-                        {
-                            "action.name": action_name,
-                            "action.retry.count": retries,
-                        },
-                    )
-                    return ActionDecisionOutcome(result, SUCCESS_TYPE_NORMAL)
-                except Exception as retry_exc:
-                    add_event(
-                        "exception",
-                        {
-                            "exception.type": type(retry_exc).__name__,
-                            "exception.message": str(retry_exc),
-                            "exception.stacktrace": "".join(
-                                traceback.format_exception(
-                                    type(retry_exc),
-                                    retry_exc,
-                                    retry_exc.__traceback__,
-                                )
-                            ),
-                            "exception.escaped": False,
-                            "action.retry.count": retries,
-                        },
-                    )
-                    exc = retry_exc
-                    continue
-            if selected == "skip":
-                add_event(
-                    "action.skipped",
-                    {"action.name": action_name, "action.retry.count": retries},
-                )
-                return ActionDecisionOutcome(
-                    decision.get("result", decision.get("return_value")),
-                    SUCCESS_TYPE_SKIP,
-                )
-            if selected == "abort":
-                add_event(
-                    "action.aborted",
-                    {"action.name": action_name, "action.retry.count": retries},
-                )
-                raise exc
-            add_event(
-                "action.operator_intervention",
-                {
-                    "action.name": action_name,
-                    "action.retry.count": retries,
-                    "action.decision": selected,
-                },
-            )
-            return ActionDecisionOutcome(
-                self._approved_result_value(decision),
-                SUCCESS_TYPE_OPERATOR_INTERVENTION,
-            )
-
     def _create_execute_callback(self, action_name, action_value_mapping):
         """创建动作执行回调函数"""
 
@@ -2779,6 +2572,13 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                         execution_error_info["severity"] = str(
                             getattr(severity, "value", severity)
                         )
+                elif not execution_success and execution_error_info is None:
+                    # P0-2：suc:false（无 Python 异常）也要产出 error_info，
+                    # 透传设备结构化错误或合成 ActionResultError，
+                    # 使其与异常路径走同一套 error_policy。
+                    execution_error_info = _coerce_device_error_info(
+                        report_action_name, _raw_result, execution_error
+                    )
 
             # 清理 feedback timer
             if _feedback_timer is not None:
@@ -2794,6 +2594,11 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             # 执行失败时跳过物料状态更新
             if execution_error:
                 execution_success = False
+            if not execution_success and execution_error_info is None:
+                # 兜底（P0-2）：future 创建失败等旁路失败同样合成 error_info
+                execution_error_info = _coerce_device_error_info(
+                    report_action_name, None, execution_error
+                )
 
             # 向Host更新物料当前状态
             if not execution_error and action_name not in ["create_resource_detailed", "create_resource"]:

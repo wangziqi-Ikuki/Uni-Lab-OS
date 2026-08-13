@@ -2171,6 +2171,20 @@ class WebSocketClient(BaseCommunicationClient):
             )
         return queued
 
+    def publish_job_error_decision_resolved(self, payload: Dict[str, Any]) -> bool:
+        """上报决策结果（含超时自动决策），后端可据此审计谁/为何做的决策。"""
+
+        if self.is_disabled or not self.is_connected():
+            return False
+        message = {"action": "job_error_decision_resolved", "data": payload}
+        queued = self.message_processor.send_message(message)
+        if queued:
+            logger.info(
+                f"[WebSocketClient] Action error decision resolved: "
+                f"decision={payload.get('decision_id')} action={payload.get('selected_action')}"
+            )
+        return queued
+
     def send_ping(self, ping_id: str, timestamp: float) -> None:
         """发送ping消息"""
         if self.is_disabled or not self.is_connected():

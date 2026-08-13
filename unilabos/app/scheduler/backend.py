@@ -71,6 +71,8 @@ class JobExecutionBackend:
         # 设备状态存储（DeviceStateStore；None = 不落盘）与监控总线
         self.device_state = device_state_store
         self._monitor = monitor
+        # 状态联锁管理器（StatusIncidentManager；由 composition root 注入）
+        self.status_incidents: Any = None
 
         self._events: "queue.Queue[tuple[Any, tuple]]" = queue.Queue()
         self._worker: Optional[threading.Thread] = None
@@ -153,6 +155,15 @@ class JobExecutionBackend:
         else:
             logger.info("[JobExecutionBackend] job %s queued", job_log)
 
+    def cancel_job(self, job_id: str) -> None:
+        """调度器侧取消入口（P0-1）：经 worker 串行处理，避免与 start/finished 竞态。
+
+        - 排队中（未 send_goal）的 job：直接从设备队列摘除，无 ROS 终态回调；
+        - 已启动的 job（含运行中/等待异常决策/retry-fallback 在途）：
+          转发 HostNode.cancel_job，终态经 publish_job_status 正常回流一次。
+        """
+        self._put_event(("cancel", job_id))
+
     def add_job_finished_listener(self, listener: Callable[..., None]) -> None:
         """注册完成回调；兼容 3 参 (job_id, success, ret_value) 旧签名。"""
         import inspect
@@ -220,7 +231,7 @@ class JobExecutionBackend:
 
         ROS 回调线程里只做入队，SQLite 写入由 worker 串行执行。
         """
-        if self.device_state is None:
+        if self.device_state is None and self.status_incidents is None:
             return
         value = device_status.get(device_id, {}).get(property_name)
         if not isinstance(value, (bool, int, float, str)):
@@ -237,16 +248,21 @@ class JobExecutionBackend:
         return results
 
     def _write_device_property(self, device_id: str, prop: str, value: Any) -> bool:
-        changed = self.device_state.set(device_id, prop, value)
-        if changed and self._monitor is not None:
-            try:
-                self._monitor.emit(
-                    "device",
-                    "device_property",
-                    {"device_id": device_id, "property": prop, "value": value},
-                )
-            except Exception:  # noqa: BLE001 - 监控故障不影响状态落盘
-                pass
+        changed = False
+        if self.device_state is not None:
+            changed = self.device_state.set(device_id, prop, value)
+            if changed and self._monitor is not None:
+                try:
+                    self._monitor.emit(
+                        "device",
+                        "device_property",
+                        {"device_id": device_id, "property": prop, "value": value},
+                    )
+                except Exception:  # noqa: BLE001 - 监控故障不影响状态落盘
+                    pass
+        # 状态联锁评估（observe 内部自带 fail-open，不影响状态落盘链路）
+        if self.status_incidents is not None:
+            self.status_incidents.observe(device_id, prop, value)
         return changed
 
     # ── Host 异常决策状态的 REST 适配 ────────────────────────
@@ -305,6 +321,8 @@ class JobExecutionBackend:
                             self._handle_finished(event[1], event[2], event[3], suc_type)
                         elif event[0] == "device_status":
                             self._write_device_property(event[1], event[2], event[3])
+                        elif event[0] == "cancel":
+                            self._handle_cancel(event[1])
             except Exception:  # noqa: BLE001 - worker 不允许死
                 logger.exception("[JobExecutionBackend] event %s failed", event[0])
             finally:
@@ -376,6 +394,30 @@ class JobExecutionBackend:
             except Exception:  # noqa: BLE001 - 单个 listener 异常不阻断其他
                 logger.exception("[JobExecutionBackend] job finished listener failed")
 
+    def _handle_cancel(self, job_id: str) -> None:
+        job = self.device_manager.get_job_info(job_id)
+        if job is not None and job.status == JobStatus.QUEUE:
+            # 尚未启动：从设备队列摘除即可（不会有 ROS 终态回调）
+            success, next_job, _lock_became_free = self.device_manager.cancel_job(job_id)
+            logger.info(
+                "[JobExecutionBackend] queued job %s cancel: %s", job_id[:8], success
+            )
+            if next_job is not None:
+                self._put_event(("start", next_job), context=next_job.trace_context)
+            return
+        host_node = self._host_node_getter()
+        cancel = getattr(host_node, "cancel_job", None) if host_node is not None else None
+        if not callable(cancel):
+            logger.warning(
+                "[JobExecutionBackend] cannot cancel job %s: host unavailable", job_id[:8]
+            )
+            return
+        try:
+            result = cancel(job_id)
+            logger.info("[JobExecutionBackend] job %s cancel -> %s", job_id[:8], result)
+        except Exception:  # noqa: BLE001 - 取消失败不能拖垮 worker
+            logger.exception("[JobExecutionBackend] cancel job %s failed", job_id[:8])
+
     @staticmethod
     def _default_host_getter() -> Any:
         from unilabos.ros.nodes.presets.host_node import HostNode
@@ -424,6 +466,69 @@ def make_device_lock_resource_resolver(
     return resolve
 
 
+def make_host_status_policy_resolver(
+    host_node_getter: Optional[Callable[[], Any]] = None,
+) -> Callable[[str, str], Optional[Dict[str, Any]]]:
+    """生产 status_policy resolver：读取 Host 侧 ``_status_policies`` 权威副本。
+
+    Host 在装配设备时（initialize_device）经
+    ``unilabos.registry.status_policy.collect_status_policies`` 扫描驱动类，
+    把归一化策略写入 ``HostNode._status_policies[device_id]``。
+    """
+    getter = host_node_getter or JobExecutionBackend._default_host_getter
+
+    def resolve(device_id: str, property_name: str) -> Optional[Dict[str, Any]]:
+        host_node = getter()
+        if host_node is None:
+            return None
+        policies = getattr(host_node, "_status_policies", None) or {}
+        device_policies = policies.get(device_id)
+        if not isinstance(device_policies, dict):
+            return None
+        return device_policies.get(property_name)
+
+    return resolve
+
+
+def make_backend_recovery_executor(backend: "JobExecutionBackend") -> Callable[..., str]:
+    """生产恢复动作 executor：经微后端正常 dispatch（设备队列/锁语义不变）。
+
+    动作白名单由注册表 ``status_policy.recovery_action`` 保证——manager 只会
+    传入归一化策略里声明的动作。返回 job_id 供 manager 关联完成回调。
+    """
+    import uuid as uuid_mod
+
+    def execute(
+        incident_id: str, device_id: str, action_name: str, params: Dict[str, Any]
+    ) -> str:
+        # 解析 action_type（UniLabJsonCommand* 路由需要）；Host 权威副本优先
+        action_type = ""
+        host_node = backend._host_node_getter()
+        if host_node is not None:
+            mappings = getattr(host_node, "_action_value_mappings", None) or {}
+            device_mappings = mappings.get(device_id) or {}
+            mapping = device_mappings.get(action_name) or device_mappings.get(
+                f"auto-{action_name}"
+            )
+            if isinstance(mapping, dict) and mapping.get("type") is not None:
+                mapping_type = mapping["type"]
+                action_type = getattr(mapping_type, "__name__", None) or str(mapping_type)
+        job_id = uuid_mod.uuid4().hex
+        payload = DispatchPayload(
+            job_id=job_id,
+            task_id=f"status-recovery-{incident_id[:8]}",
+            device_id=device_id,
+            action=action_name,
+            action_type=action_type,
+            action_args=dict(params),
+            sample_material={},
+        )
+        backend.dispatch(payload)
+        return job_id
+
+    return execute
+
+
 def create_edge_stack(
     orderer: Any = None,
     device_manager: Optional[DeviceActionManager] = None,
@@ -446,8 +551,12 @@ def create_edge_stack(
     （publish_device_status bridge + REST 上报，独立 SQLite）。
     ``history`` 传入 WorkflowHistoryStore 时持久化工作流/job 执行历史
     （第三个独立 SQLite）。
+    状态联锁（StatusIncidentManager）默认装配：策略来自 Host
+    ``_status_policies``（注册表 ``@topic_config(status_policy=...)``），
+    hold 施加到 scheduler，恢复动作经本 backend 正常 dispatch。
     """
     from unilabos.app.scheduler.service import EdgeScheduler
+    from unilabos.app.scheduler.status_incidents import StatusIncidentManager
 
     backend = JobExecutionBackend(
         device_manager=device_manager,
@@ -466,6 +575,14 @@ def create_edge_stack(
         history=history,
     )
     backend.add_job_finished_listener(scheduler.on_job_finished)
+    status_incidents = StatusIncidentManager(
+        policy_resolver=make_host_status_policy_resolver(host_node_getter),
+        hold_sink=scheduler,
+        monitor=monitor,
+        recovery_executor=make_backend_recovery_executor(backend),
+    )
+    backend.status_incidents = status_incidents
+    backend.add_job_finished_listener(status_incidents.on_recovery_job_finished)
     backend.start()
     return scheduler, backend
 
@@ -474,5 +591,7 @@ __all__ = [
     "JobExecutionBackend",
     "JobFinishedListener",
     "create_edge_stack",
+    "make_backend_recovery_executor",
     "make_device_lock_resource_resolver",
+    "make_host_status_policy_resolver",
 ]
