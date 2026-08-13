@@ -259,7 +259,7 @@ def configure_material_startup(args_dict: Dict[str, Any]) -> str:
 
     source_arg = args_dict.get("material_source")
     production_control_enabled = (
-        "edge_control" in args_dict.get("app_bridges", [])
+        "edge_control" in (args_dict.get("app_bridges") or [])
         or args_dict.get("scheduler_authority_profile") == "backend_controlled"
     )
     source = (
@@ -319,7 +319,7 @@ def configure_runtime_storage(
     validate_store_layout(build_store_migration_manifest(paths))
     profile = select_scheduler_authority_profile(
         args_dict.get("scheduler_authority_profile"),
-        edge_control_enabled="edge_control" in args_dict.get("app_bridges", []),
+        edge_control_enabled="edge_control" in (args_dict.get("app_bridges") or []),
     )
     BasicConfig.runtime_storage_paths = paths
     BasicConfig.scheduler_authority_profile = profile.value
@@ -345,7 +345,7 @@ def should_start_edge_scheduler(
     """独立运行默认启用微后端；生产控制面启用时由云端负责调度。"""
 
     production_control_enabled = (
-        "edge_control" in args_dict.get("app_bridges", [])
+        "edge_control" in (args_dict.get("app_bridges") or [])
         or args_dict.get("scheduler_authority_profile") == "backend_controlled"
     )
     return (
@@ -365,8 +365,8 @@ def should_attach_legacy_http_bridge(args_dict: Dict[str, Any]) -> bool:
     """
 
     return (
-        "fastapi" in args_dict.get("app_bridges", [])
-        and "edge_control" not in args_dict.get("app_bridges", [])
+        "fastapi" in (args_dict.get("app_bridges") or [])
+        and "edge_control" not in (args_dict.get("app_bridges") or [])
         and HTTPConfig.material_source == "backend"
     )
 
