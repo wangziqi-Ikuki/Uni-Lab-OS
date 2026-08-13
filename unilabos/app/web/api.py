@@ -1275,6 +1275,26 @@ def api_get_online_devices():
     return Resp(data=data)
 
 
+@api.get("/manual-confirm/users", summary="Manual confirm assignable users", response_model=Resp)
+def api_get_manual_confirm_users():
+    """获取 unilabos_manual_confirm 控件的可选用户列表（确认人候选）。
+
+    Edge 微后端当前没有用户数据权威（无用户表 / 无云端用户同步 /
+    workflow_manual_confirmation.assignee_user_ids 存的是不透明用户 id 字符串），
+    因此本端点是**最小兜底契约**：
+
+    - ``users``：候选用户列表，元素形如 ``{"user_id": str, "display_name": str}``；
+      当前恒为空列表。
+    - ``source``：候选数据来源。``"none"`` 表示 Edge 无用户权威；未来接入云端
+      用户同步或本地成员表时扩展为其他取值，前端按 source 决定是否只读下拉。
+    - ``allow_free_input``：``true`` 表示前端应允许自由输入用户 id 字符串
+      （与 assignee_user_ids 的不透明字符串数组语义一致）。
+
+    不依赖 HostNode，Host 未初始化时同样可用。
+    """
+    return Resp(data={"users": [], "source": "none", "allow_free_input": True})
+
+
 @api.get("/devices/{device_id}/actions", summary="Device actions list", response_model=Resp)
 def api_get_device_actions(device_id: str):
     """获取设备可用的动作列表
