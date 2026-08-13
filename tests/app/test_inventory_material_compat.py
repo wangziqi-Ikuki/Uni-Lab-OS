@@ -113,12 +113,20 @@ def test_legacy_query_returns_flat_resource_dict_tree() -> None:
     canonical = service.store.list_material_sites("edge-rack")[0]
     assert site["uuid"] == canonical["uuid"]
     assert site["uuid"] != "site-a1"  # template identity is never reused
+    assert site["schema_version"] == 1
     assert site["label"] == "A1"
-    assert site["occupied_by"] == "tube-a1"
     assert site["occupied_material_uuid"] == "edge-tube"
     assert site["material_uuid"] == "edge-rack"
-    assert site["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
-    assert site["size"] == {"width": 10.0, "height": 10.0, "depth": 20.0}
+    assert site["template_name"] == nodes[0]["template_name"]
+    # 严格 ResourceSite v1：几何字段扁平化，禁止旧嵌套形态与 occupied_by
+    assert "occupied_by" not in site
+    assert "position" not in site and "size" not in site and "rotation" not in site
+    assert (site["position_x"], site["position_y"], site["position_z"]) == (1.0, 2.0, 3.0)
+    assert (site["width"], site["length"], site["depth"]) == (10.0, 10.0, 20.0)
+    assert site["visible"] is True
+    assert (site["rotation_x"], site["rotation_y"], site["rotation_z"]) == (0.0, 0.0, 0.0)
+    assert site["parent_link"] == ""
+    assert site["index"] == 0
 
     for node in nodes:
         ResourceDict.model_validate(node)

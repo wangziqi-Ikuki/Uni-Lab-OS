@@ -13,7 +13,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class InvalidCursorAdvance(ValueError):
@@ -955,6 +955,32 @@ _SCHEMA_V7_SITE_CONTENT_TYPE = (
     "CHECK (json_valid(content_type) AND json_type(content_type) = 'array')"
 )
 
+# v8：完整保存 ResourceSite v1 的持久化字段。
+#
+# - site_index：规范 index（JSON 编码，既能存整数 3 也能存字符串 "A1"）。
+#   空串表示尚未回填；读侧回退 sort_order。sort_order 保留为整数排序投影
+#   （legacy 兼容列，新接口一律使用 label/index 语义，label ↔ name 映射）。
+# - visible / rotation_x/y/z / parent_link：Site v1 的显示与几何字段。
+# - template_name：Site 归属物料的模板名快照（v1 要求 Site 携带
+#   template_name 且与 owner 一致；空串表示由读侧从模板名回填）。
+_SCHEMA_V8_SITE_COLUMNS = {
+    "site_index": (
+        "TEXT NOT NULL DEFAULT '' "
+        "CHECK (site_index = '' OR json_valid(site_index))"
+    ),
+    "visible": "INTEGER NOT NULL DEFAULT 1 CHECK (visible IN (0, 1))",
+    "rotation_x": "REAL NOT NULL DEFAULT 0",
+    "rotation_y": "REAL NOT NULL DEFAULT 0",
+    "rotation_z": "REAL NOT NULL DEFAULT 0",
+    "parent_link": "TEXT NOT NULL DEFAULT ''",
+    "template_name": "TEXT NOT NULL DEFAULT ''",
+}
+
+# v8 回填：历史行的 index 只有 sort_order 一个事实，按 JSON 数字回填。
+_SCHEMA_V8_BACKFILL_SITE_INDEX = (
+    "UPDATE site SET site_index = CAST(sort_order AS TEXT) WHERE site_index = ''"
+)
+
 # v2：实验室操作系统布局层（元信息 / 分区 / 2D 摆放）。
 # 只增表不改旧表，v1 库可原地升级。
 _SCHEMA_V2 = """
@@ -1163,6 +1189,17 @@ class InventoryStore:
                 }
                 if "content_type" not in site_columns:
                     self._conn.execute(_SCHEMA_V7_SITE_CONTENT_TYPE)
+            if current < 8:
+                site_columns = {
+                    row[1]
+                    for row in self._conn.execute("PRAGMA table_info(site)").fetchall()
+                }
+                for column, definition in _SCHEMA_V8_SITE_COLUMNS.items():
+                    if column not in site_columns:
+                        self._conn.execute(
+                            f"ALTER TABLE site ADD COLUMN {column} {definition}"
+                        )
+                self._conn.execute(_SCHEMA_V8_BACKFILL_SITE_INDEX)
             if current < SCHEMA_VERSION:
                 self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 self._conn.commit()

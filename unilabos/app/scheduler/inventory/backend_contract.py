@@ -397,7 +397,9 @@ class BackendResourceService:
                     if position is not None:
                         self._upsert_relative_position(conn, current_uuid, position)
                     if components:
-                        materialize_component_sites(conn, current_uuid, component)
+                        materialize_component_sites(
+                            conn, current_uuid, component, str(template["name"])
+                        )
 
                 placement = values.get("site_placement")
                 if placement:

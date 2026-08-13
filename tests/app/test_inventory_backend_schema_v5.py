@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from unilabos.app.scheduler.inventory import store as store_module
@@ -291,6 +292,70 @@ def test_divergent_v5_type_backup_survives_restart_between_v5_and_v6(tmp_path):
     assert store.query_one("PRAGMA integrity_check")["integrity_check"] == "ok"
     assert store.query_all("PRAGMA foreign_key_check") == []
     store.close()
+
+
+def test_v7_database_adds_site_v1_columns_and_backfills_index(tmp_path):
+    """v7→v8：补 Site v1 字段列，site_index 从 sort_order 回填。"""
+
+    database = tmp_path / "inventory-v7.db"
+    store = InventoryStore(str(database))
+    with store.transaction() as connection:
+        connection.execute(
+            "INSERT INTO inventory_resource_template VALUES (?,?,?,?,?)",
+            ("tpl-rack", "Rack", "container", "{}", 1),
+        )
+        connection.execute(
+            """
+            INSERT INTO material_instance(
+                edge_uuid,legacy_cloud_id,lot_id,template_id,barcode,status,
+                version,parent_uuid
+            ) VALUES (?,?,?,?,?,?,?,?)
+            """,
+            ("owner", "", "", "tpl-rack", "A", "warehouse", 1, ""),
+        )
+    store.close()
+
+    connection = sqlite3.connect(database)
+    for column in (
+        "site_index",
+        "visible",
+        "rotation_x",
+        "rotation_y",
+        "rotation_z",
+        "parent_link",
+        "template_name",
+    ):
+        connection.execute(f"ALTER TABLE site DROP COLUMN {column}")
+    connection.execute(
+        "INSERT INTO site "
+        "(uuid,create_time,update_time,material_uuid,name,sort_order,"
+        "position_x,position_y,position_z,width,length,depth,content_type) "
+        "VALUES ('site-1',0,0,'owner','B2',7,1,2,3,10,20,30,'[]')"
+    )
+    connection.execute("PRAGMA user_version=7")
+    connection.commit()
+    connection.close()
+
+    migrated = InventoryStore(str(database))
+    assert migrated.query_one("PRAGMA user_version")["user_version"] == SCHEMA_VERSION
+    columns = {row["name"] for row in migrated.query_all("PRAGMA table_info(site)")}
+    assert {
+        "site_index",
+        "visible",
+        "rotation_x",
+        "rotation_y",
+        "rotation_z",
+        "parent_link",
+        "template_name",
+    } <= columns
+    row = migrated.query_one("SELECT * FROM site WHERE uuid='site-1'")
+    # site_index 是 JSON 编码 TEXT（兼容整数 index 与 "A1" 字符串 index）
+    assert json.loads(row["site_index"]) == 7  # 从 sort_order 回填
+    assert row["visible"] == 1
+    assert (row["rotation_x"], row["rotation_y"], row["rotation_z"]) == (0.0, 0.0, 0.0)
+    assert row["parent_link"] == ""
+    assert migrated.query_one("PRAGMA integrity_check")["integrity_check"] == "ok"
+    migrated.close()
 
 
 def test_fresh_v6_legacy_views_write_the_canonical_material_once(tmp_path):

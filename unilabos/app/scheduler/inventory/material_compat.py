@@ -10,11 +10,13 @@ inventory table layout.
 from __future__ import annotations
 
 import json
+import uuid as uuid_module
 from copy import deepcopy
 from typing import Any, Dict, Iterable, List, Optional
 
 from unilabos.app.scheduler.inventory.store import InventoryStore
 from unilabos.app.scheduler.inventory.site_spec import template_site_specs
+from unilabos.resources.resource_tracker import ResourceSite
 
 
 _RESOURCE_FIELDS = {
@@ -36,6 +38,7 @@ _RESOURCE_FIELDS = {
     "machine_name",
     "barcode",
     "barcode_symbology",
+    "template_name",
     "sites",
     "liquids",
     "liquid_history",
@@ -93,69 +96,112 @@ def _instance_by_uuid(store: InventoryStore, value: str) -> Optional[Dict[str, A
     )
 
 
-def _instance_display_name(store: InventoryStore, instance_uuid: str) -> str:
-    instance = store.get_instance(instance_uuid)
-    if instance is None:
-        return instance_uuid
-    template = store.get_template(str(instance.get("template_id") or ""))
-    prototype = _resource_spec(template)
-    return str(
-        prototype.get("name")
-        or prototype.get("id")
-        or instance.get("barcode")
-        or instance_uuid
+def _template_canonical_name(
+    store: InventoryStore, template: Optional[Dict[str, Any]]
+) -> str:
+    """模板稳定名：canonical ``resource_template.name``（非视图 display name）。"""
+
+    template_id = str((template or {}).get("template_id") or "")
+    if not template_id:
+        return ""
+    row = store.query_one(
+        "SELECT name FROM resource_template WHERE uuid = ?", (template_id,)
     )
+    return str((row or {}).get("name") or template_id)
+
+
+def _canonical_site_index(row: Dict[str, Any]) -> Any:
+    """规范 index：优先 v8 的 site_index（JSON），回退整数 sort_order。"""
+
+    raw = str(row.get("site_index") or "")
+    if raw:
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            decoded = raw
+        if isinstance(decoded, (int, str)) and not isinstance(decoded, bool):
+            return decoded
+    return int(row["sort_order"])
+
+
+def _row_site_v1(
+    row: Dict[str, Any],
+    material_uuid: str,
+    template_name: str,
+) -> Dict[str, Any]:
+    """把 site 行投影为严格 ResourceSite v1（不含嵌套 position/size/rotation）。"""
+
+    occupied_uuid = str(row.get("occupied_material_uuid") or "")
+    payload = {
+        "schema_version": 1,
+        "uuid": str(row["uuid"]),
+        "template_name": str(row.get("template_name") or "") or template_name,
+        "material_uuid": material_uuid,
+        "index": _canonical_site_index(row),
+        "label": str(row["name"]),
+        "visible": bool(row.get("visible", 1)),
+        "occupied_material_uuid": occupied_uuid or None,
+        "position_x": float(row["position_x"]),
+        "position_y": float(row["position_y"]),
+        "position_z": float(row["position_z"]),
+        "width": float(row["width"]),
+        "length": float(row["length"]),
+        "depth": float(row["depth"]),
+        "rotation_x": float(row.get("rotation_x") or 0.0),
+        "rotation_y": float(row.get("rotation_y") or 0.0),
+        "rotation_z": float(row.get("rotation_z") or 0.0),
+        "content_type": _json_object_list(row.get("content_type")),
+        "allowed_resource_template_uuids": _json_object_list(
+            row.get("allowed_resource_template_uuids")
+        ),
+        "parent_link": str(row.get("parent_link") or ""),
+        "description": str(row.get("description") or ""),
+        "meta_data": _json_object(row.get("meta_data")),
+    }
+    return ResourceSite.model_validate(payload).model_dump()
+
+
+def _prototype_site_v1(
+    prototype: Dict[str, Any],
+    ordinal: int,
+    material_uuid: str,
+    template_name: str,
+) -> Dict[str, Any]:
+    """未落库的模板 Site 原型 → 严格 v1（uuid 由 material+label 确定性派生）。"""
+
+    site = deepcopy(prototype)
+    site.setdefault("index", ordinal)
+    site.setdefault("label", str(site["index"]))
+    # 模板原型没有实例 Site 身份；同一物料同一 label 派生同一 UUID，
+    # 避免每次查询产生漂移身份。落库（materialize）后以行 UUID 为准。
+    site["uuid"] = str(
+        uuid_module.uuid5(
+            uuid_module.NAMESPACE_URL,
+            f"unilab-edge-site:{material_uuid}:{site['label']}",
+        )
+    )
+    site["material_uuid"] = material_uuid
+    site.setdefault("template_name", template_name)
+    return ResourceSite.model_validate(site).model_dump()
 
 
 def _material_sites(
     store: InventoryStore,
     material_uuid: str,
     template: Optional[Dict[str, Any]],
+    template_name: str = "",
 ) -> Optional[List[Dict[str, Any]]]:
-    prototypes = template_site_specs(template)
-    by_name = {
-        str(site.get("label", site.get("index", ordinal))).casefold(): site
-        for ordinal, site in enumerate(prototypes)
-    }
+    template_name = template_name or _template_canonical_name(store, template)
     rows = store.list_material_sites(material_uuid)
     if not rows:
-        return deepcopy(prototypes) if prototypes else None
-
-    result: List[Dict[str, Any]] = []
-    for row in rows:
-        name = str(row["name"])
-        site = deepcopy(by_name.get(name.casefold(), {}))
-        occupied_uuid = str(row.get("occupied_material_uuid") or "")
-        allowed = _json_object_list(row.get("allowed_resource_template_uuids"))
-        content_types = _json_object_list(row.get("content_type"))
-        site.update(
-            {
-                "uuid": str(row["uuid"]),
-                "index": site.get("index", int(row["sort_order"])),
-                "label": name,
-                "occupied_by": (
-                    _instance_display_name(store, occupied_uuid)
-                    if occupied_uuid
-                    else None
-                ),
-                "position": {
-                    "x": float(row["position_x"]),
-                    "y": float(row["position_y"]),
-                    "z": float(row["position_z"]),
-                },
-                "size": {
-                    "width": float(row["width"]),
-                    "height": float(row["length"]),
-                    "depth": float(row["depth"]),
-                },
-                "material_uuid": material_uuid,
-                "occupied_material_uuid": occupied_uuid or None,
-                "allowed_resource_template_uuids": allowed,
-                "content_type": content_types,
-            }
-        )
-        result.append(site)
-    return result
+        prototypes = template_site_specs(template)
+        if not prototypes:
+            return None
+        return [
+            _prototype_site_v1(prototype, ordinal, material_uuid, template_name)
+            for ordinal, prototype in enumerate(prototypes)
+        ]
+    return [_row_site_v1(row, material_uuid, template_name) for row in rows]
 
 
 def _json_object_list(value: Any) -> List[str]:
@@ -221,6 +267,20 @@ def _node_from_instance(
     # consumers retain them instead of losing information during projection.
     data.update(state)
 
+    material_type = str(
+        instance.get("type")
+        or base.get("type")
+        or (template or {}).get("category")
+        or "resource"
+    )
+    # 节点根字段与其 sites 共用同一模板身份（ResourceDict 校验二者必须一致）；
+    # 稳定身份是 canonical resource_template.name，而非视图 display name。
+    resolved_template_name = str(
+        base.get("template_name")
+        or _template_canonical_name(store, template)
+        or material_type
+    )
+
     node: Dict[str, Any] = {
         **base,
         "id": node_id,
@@ -233,20 +293,16 @@ def _node_from_instance(
         "parent_uuid": str(instance.get("parent_uuid") or ""),
         # Prefer the persisted Backend-compatible type.  ``resource`` remains
         # the deterministic fallback for older templates without a PLR type.
-        "type": str(
-            instance.get("type")
-            or base.get("type")
-            or (template or {}).get("category")
-            or "resource"
-        ),
+        "type": material_type,
         "class": str(base.get("class") or ""),
+        "template_name": resolved_template_name,
         "config": config,
         "data": data,
         "extra": extra,
         "machine_name": str(base.get("machine_name") or ""),
         "barcode": barcode,
         "barcode_symbology": str(base.get("barcode_symbology") or ""),
-        "sites": _material_sites(store, edge_uuid, template),
+        "sites": _material_sites(store, edge_uuid, template, resolved_template_name),
     }
     return node
 

@@ -220,12 +220,32 @@ def _site_admission_rules(site: Mapping[str, Any]) -> tuple[List[str], List[str]
     return allowed, normalized_content_types
 
 
+def _site_axis(site: Mapping[str, Any], flat_key: str, nested_key: str, axis: str) -> float:
+    """Read one geometry axis, preferring the flat Site v1 field."""
+
+    if site.get(flat_key) is not None:
+        return _number(site.get(flat_key))
+    return _axis(site.get(nested_key), axis, 0.0)
+
+
+def _site_extent(site: Mapping[str, Any], flat_key: str, size_key: str) -> float:
+    if site.get(flat_key) is not None:
+        return max(0.0, _number(site.get(flat_key)))
+    return max(0.0, _number(_mapping(site.get("size")).get(size_key)))
+
+
 def materialize_component_sites(
     connection: sqlite3.Connection,
     material_uuid: str,
     component: Mapping[str, Any],
+    template_name: str = "",
 ) -> List[str]:
-    """Create one component's Sites with fresh stable UUIDs and resolved tags."""
+    """Create one component's Sites with fresh stable UUIDs and resolved tags.
+
+    Both the flat ResourceSite v1 shape (``position_x`` / ``width`` /
+    ``rotation_x`` …) and the legacy nested shape (``position`` / ``size``)
+    are accepted; the flat field wins when both are present.
+    """
 
     created: List[str] = []
     seen_names: set[str] = set()
@@ -247,12 +267,13 @@ def materialize_component_sites(
         if existing is not None:
             continue
 
-        position = _mapping(site.get("position"))
-        size = _mapping(site.get("size"))
         allowed, content_types = _site_admission_rules(site)
         sort_order = index if isinstance(index, int) and index >= 0 else ordinal
+        # 规范 index 以 JSON 存储：整数存 `3`，字符串存 `"A1"`。
+        canonical_index = index if isinstance(index, (int, str)) else ordinal
         site_uuid = str(uuid4())
         timestamp = _now()
+        visible = site.get("visible")
         connection.execute(
             """
             INSERT INTO site(
@@ -260,26 +281,39 @@ def materialize_component_sites(
                 material_uuid,name,sort_order,allowed_resource_template_uuids,
                 content_type,
                 occupied_material_uuid,position_x,position_y,position_z,
-                depth,length,width
-            ) VALUES (?,?,?,NULL,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)
+                depth,length,width,
+                site_index,visible,rotation_x,rotation_y,rotation_z,
+                parent_link,template_name
+            ) VALUES (?,?,?,NULL,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 site_uuid,
                 timestamp,
                 timestamp,
                 site.get("description"),
-                "{}",
+                json.dumps(
+                    _mapping(site.get("meta_data")),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
                 material_uuid,
                 name,
                 sort_order,
                 json.dumps(allowed, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(content_types, ensure_ascii=False, separators=(",", ":")),
-                _number(position.get("x")),
-                _number(position.get("y")),
-                _number(position.get("z")),
-                max(0.0, _number(size.get("depth"))),
-                max(0.0, _number(size.get("height"))),
-                max(0.0, _number(size.get("width"))),
+                _site_axis(site, "position_x", "position", "x"),
+                _site_axis(site, "position_y", "position", "y"),
+                _site_axis(site, "position_z", "position", "z"),
+                _site_extent(site, "depth", "depth"),
+                _site_extent(site, "length", "height"),
+                _site_extent(site, "width", "width"),
+                json.dumps(canonical_index, ensure_ascii=False),
+                1 if (visible is None or bool(visible)) else 0,
+                _site_axis(site, "rotation_x", "rotation", "x"),
+                _site_axis(site, "rotation_y", "rotation", "y"),
+                _site_axis(site, "rotation_z", "rotation", "z"),
+                str(site.get("parent_link") or ""),
+                str(site.get("template_name") or template_name or ""),
             ),
         )
         created.append(site_uuid)
@@ -293,13 +327,17 @@ def materialize_template_sites(
 ) -> List[str]:
     """Compatibility wrapper for callers that materialize only a root Material."""
 
+    template_name = str((template or {}).get("name") or "")
     components = template_components(template)
     if components:
-        return materialize_component_sites(connection, material_uuid, components[0])
+        return materialize_component_sites(
+            connection, material_uuid, components[0], template_name
+        )
     return materialize_component_sites(
         connection,
         material_uuid,
         {"config": {"sites": template_site_specs(template)}},
+        template_name,
     )
 
 
