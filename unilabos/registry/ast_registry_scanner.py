@@ -37,7 +37,7 @@ from unilabos.resources.site_definition import normalize_available_sites
 
 MAX_SCAN_DEPTH = 10      # 最大目录递归深度
 MAX_SCAN_FILES = 1000    # 最大扫描文件数量
-_CACHE_VERSION = 9       # 缓存格式版本号，格式变更时递增（合并 site-model + error-decision 后递增）
+_CACHE_VERSION = 10      # 缓存格式版本号，格式变更时递增（合并 site-model + error-decision + backend 元数据后递增，双 9 冲突升 10）
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 # 合法的装饰器来源模块
@@ -408,7 +408,9 @@ def _parse_file(
                     "displayname": displayname,
                     "icon": device_args.get("icon", ""),
                     "version": device_args.get("version", "1.0.0"),
-                    "device_type": _detect_class_type(node, import_map),
+                    "device_type": device_args.get("device_type")
+                    or _detect_class_type(node, import_map),
+                    "supported_backends": device_args.get("supported_backends"),
                     "handles": device_args.get("handles", []),
                     "available_sites": normalize_available_sites(
                         device_args.get("available_sites")
@@ -436,6 +438,7 @@ def _parse_file(
                         "model",
                         "hardware_interface",
                         "metadata",
+                        "supported_backends",
                     ):
                         if key in overrides:
                             if key == "metadata" and isinstance(overrides[key], dict):

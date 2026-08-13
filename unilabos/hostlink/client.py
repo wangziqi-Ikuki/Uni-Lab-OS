@@ -1,23 +1,31 @@
-"""HostLink 客户端（slave 侧）：组网、在线监控、请求通道。
+"""HostLink 客户端（slave 侧）：组网、在线监控、双向请求通道。
 
 组网：配置 Host 微后端的 ip:port（HostLinkConfig / --hostlink_addr），
 ``start()`` 后台线程维持连接：connect → hello 握手 → 周期 ping 心跳；
 断线指数退避自动重连。``online`` 随时可查，状态变化回调 ``on_status_change``。
 
 请求通道：``request(action_type, ...)`` 同步等响应（按消息 id 关联，支持并发
-调用）；物料查询封装为 ``get_resource()``，返回与旧云端接口一致的
-raw dict 列表，设备端零改动换源。
+调用），``request_async`` 供 asyncio 调用方使用；物料查询封装为
+``get_resource()``，返回与旧云端接口一致的 raw dict 列表，设备端零改动换源。
 
-进程级单例：Slave 微后端 ``set_hostlink_client()`` 注册后，设备节点可用
-``get_hostlink_client()`` 查询 Host 物料；设备 Action 始终由 HostNode 走 ROS2。
+进程级单例：Slave 主流程 ``set_hostlink_client()`` 注册后，设备节点可用
+``get_hostlink_client()`` 查询 Host 物料；``--backend hostlink`` 模式下设备
+RPC/状态/Topic 也复用同一条长连接（Host→Slave 方向经 register_handler 分发）。
 """
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 import time
-import uuid as uuid_mod
+import uuid
+from concurrent.futures import (
+    Future,
+    InvalidStateError,
+    ThreadPoolExecutor,
+    TimeoutError as FutureTimeoutError,
+)
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from unilabos.hostlink.protocol import (
@@ -40,86 +48,123 @@ from unilabos.utils.tracing import (
     span,
 )
 
-InboundHandler = Callable[[Dict[str, Any]], Any]
-
 
 class _Pending:
-    __slots__ = ("event", "response")
+    """One response shared by blocking and asyncio callers."""
+
+    __slots__ = ("future",)
 
     def __init__(self) -> None:
-        self.event = threading.Event()
-        self.response: Optional[Dict[str, Any]] = None
+        self.future: Future[Dict[str, Any]] = Future()
+
+    def resolve(self, response: Dict[str, Any]) -> None:
+        if self.future.done():
+            return
+        try:
+            self.future.set_result(response)
+        except InvalidStateError:
+            # asyncio timeout/cancellation may win the race with the reader.
+            pass
+
+    def wait(self, timeout: Optional[float]) -> Dict[str, Any]:
+        return self.future.result(timeout=timeout)
+
+    async def wait_async(self, timeout: Optional[float]) -> Dict[str, Any]:
+        wrapped = asyncio.wrap_future(self.future)
+        if timeout is None:
+            return await wrapped
+        return await asyncio.wait_for(wrapped, timeout)
 
 
 class HostLinkClient:
-    """与 host 的长连接客户端；线程安全，可并发 request。"""
+    """Maintain one reconnecting TCP control connection to the Host."""
 
     def __init__(
         self,
         host: str,
-        port: int,
+        port: int = 7302,
         machine_name: str = "",
+        device_ids: Optional[Iterable[str]] = None,
         heartbeat_interval: float = 5.0,
         connect_timeout: float = 5.0,
         request_timeout: float = 10.0,
         reconnect_max_backoff: float = 10.0,
         on_status_change: Optional[Callable[[bool], None]] = None,
+        device_descriptors: Optional[Iterable[Dict[str, Any]]] = None,
+        heartbeat_payload_provider: Optional[Callable[[], Dict[str, Any]]] = None,
         node_id: str = "",
         capabilities: Optional[List[str]] = None,
-        device_ids: Optional[Iterable[str]] = None,
-    ):
-        self.host = host
-        self.port = port
-        self.machine_name = machine_name
-        self.heartbeat_interval = heartbeat_interval
-        self.connect_timeout = connect_timeout
-        self.request_timeout = request_timeout
-        self.reconnect_max_backoff = reconnect_max_backoff
+    ) -> None:
+        if not str(host or "").strip():
+            raise ValueError("HostLink host cannot be empty")
+        self.host = str(host).strip()
+        self.port = int(port)
+        self.machine_name = str(machine_name or "").strip()
+        self.heartbeat_interval = float(heartbeat_interval)
+        self.connect_timeout = float(connect_timeout)
+        self.request_timeout = float(request_timeout)
+        self.reconnect_max_backoff = float(reconnect_max_backoff)
         self.on_status_change = on_status_change
+        self.heartbeat_payload_provider = heartbeat_payload_provider
         self._identity_lock = threading.Lock()
         self._fallback_node_id = (
             str(node_id or "").strip()
-            or str(machine_name or "").strip()
-            or f"slave-{uuid_mod.uuid4().hex}"
+            or self.machine_name
+            or f"slave-{uuid.uuid4().hex}"
         )
-        self.device_ids: List[str] = []
         self.node_id = self._fallback_node_id
+        self.device_ids: List[str] = []
+        self.device_descriptors: List[Dict[str, Any]] = []
         self.configure_device_ids(device_ids or [])
+        self.configure_device_descriptors(device_descriptors or [])
         self.capabilities = list(
-            ("material-query", "ros-assist") if capabilities is None else capabilities
+            (
+                "material-query",
+                "ros-assist",
+                "device-discovery",
+                "device-rpc",
+                "service-rpc",
+                "topic-pubsub",
+            )
+            if capabilities is None
+            else capabilities
         )
+        self.hello_info: Dict[str, Any] = {}
+        self.handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {}
+        self._handlers_lock = threading.Lock()
 
         self._sock: Optional[socket.socket] = None
-        self._reader_thread: Optional[threading.Thread] = None
         self._manager_thread: Optional[threading.Thread] = None
+        self._reader_thread: Optional[threading.Thread] = None
         self._write_lock = threading.Lock()
         self._pending: Dict[str, _Pending] = {}
         self._pending_lock = threading.Lock()
-        self._handlers: Dict[str, InboundHandler] = {}
-        self._handlers_lock = threading.Lock()
         self._stop = threading.Event()
+        self._connection_lost = threading.Event()
         self._online = threading.Event()
         self._status_condition = threading.Condition()
-        #: hello 响应缓存（含 ros 组网协助）
-        self.hello_info: Dict[str, Any] = {}
-
-    # ── 生命周期 ─────────────────────────────────────────────
+        self._rpc_executor = ThreadPoolExecutor(
+            max_workers=8,
+            thread_name_prefix="hostlink-slave-rpc",
+        )
 
     def start(self) -> "HostLinkClient":
-        """启动后台连接管理线程（非阻塞）。"""
         if self._manager_thread is not None and self._manager_thread.is_alive():
             return self
         self._stop.clear()
         self._manager_thread = threading.Thread(
-            target=self._run, name="hostlink-client", daemon=True
+            target=self._run,
+            name="hostlink-client",
+            daemon=True,
         )
         self._manager_thread.start()
         return self
 
     def connect_blocking(self, timeout: Optional[float] = 10.0) -> bool:
-        """启动并等待首次上线；``None`` 表示一直等到 Host 可用。"""
+        """Start the reconnect manager and wait for a successful hello."""
+
         self.start()
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         with self._status_condition:
             while not self._online.is_set() and not self._stop.is_set():
                 remaining = None if deadline is None else deadline - time.monotonic()
@@ -133,8 +178,10 @@ class HostLinkClient:
         with self._status_condition:
             self._status_condition.notify_all()
         self._teardown_socket()
-        if self._manager_thread is not None:
+        if self._manager_thread is not None and self._manager_thread.is_alive():
             self._manager_thread.join(timeout=3)
+        self._manager_thread = None
+        self._rpc_executor.shutdown(wait=False, cancel_futures=True)
 
     @property
     def online(self) -> bool:
@@ -143,10 +190,10 @@ class HostLinkClient:
     def configure_device_ids(self, device_ids: Iterable[str]) -> None:
         """Use the unique startup device IDs as this Slave's logical identity.
 
-        This is called before the connection manager starts.  Keeping the full
-        sorted set in hello lets Host distinguish multiple Slave processes on
-        one machine and recognize the same Slave after its TCP source port
-        changes.  Empty-device utility clients retain the legacy node fallback.
+        Keeping the full sorted set in hello lets Host distinguish multiple
+        Slave processes on one machine and recognize the same Slave after its
+        TCP source port changes.  Empty-device utility clients retain the
+        legacy node fallback.
         """
 
         normalized = sorted(
@@ -162,42 +209,61 @@ class HostLinkClient:
             self.device_ids = normalized
             self.node_id = f"device:{normalized[0]}"
 
+    def configure_device_descriptors(
+        self,
+        descriptors: Iterable[Dict[str, Any]],
+    ) -> None:
+        normalized: List[Dict[str, Any]] = []
+        for descriptor in descriptors:
+            if not isinstance(descriptor, dict):
+                continue
+            device_id = str(descriptor.get("id") or "").strip()
+            if not device_id:
+                continue
+            item = dict(descriptor)
+            item["id"] = device_id
+            normalized.append(item)
+        self.device_descriptors = sorted(normalized, key=lambda item: item["id"])
+        if self.device_descriptors:
+            self.configure_device_ids(item["id"] for item in self.device_descriptors)
+
     def register_handler(
         self,
         action_type: str,
-        handler: InboundHandler,
+        handler: Callable[[Dict[str, Any]], Any],
         *,
         capability: str = "",
     ) -> None:
         """Register a Host -> Slave RPC handler on the existing long connection.
 
-        The reverse direction is reserved for control-plane extensions.  Device
-        Action traffic deliberately remains on the HostNode/ROS2 path.
+        ``capability`` 非空时会加入能力表；已在线则后台补发一次 hello，
+        让 Host 立即看到新能力。
         """
 
         with self._handlers_lock:
-            self._handlers[action_type] = handler
+            self.handlers[str(action_type)] = handler
         if capability and capability not in self.capabilities:
             self.capabilities.append(capability)
-        if self.online:
-            threading.Thread(
-                target=self._refresh_hello,
-                daemon=True,
-                name="hostlink-refresh-hello",
-            ).start()
-
-    # ── 请求通道 ─────────────────────────────────────────────
+            if self.online:
+                threading.Thread(
+                    target=self._refresh_hello,
+                    daemon=True,
+                    name="hostlink-refresh-hello",
+                ).start()
 
     def request(
         self,
         action_type: str,
         data: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
         query_key: str = "",
         key: str = "",
-        timeout: Optional[float] = None,
     ) -> Any:
         if action_type in (ActionType.PING, ActionType.HELLO):
-            return self._request(action_type, data, query_key, key, timeout)
+            return self._request(
+                action_type, data, timeout, query_key=query_key, key=key,
+                require_online=True,
+            )
         with span(
             "hostlink.request",
             kind="client",
@@ -208,38 +274,29 @@ class HostLinkClient:
                 "server.port": self.port,
             },
         ):
-            return self._request(action_type, data, query_key, key, timeout)
+            return self._request(
+                action_type, data, timeout, query_key=query_key, key=key,
+                require_online=True,
+            )
 
-    def _request(
+    async def request_async(
         self,
         action_type: str,
         data: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
         query_key: str = "",
         key: str = "",
-        timeout: Optional[float] = None,
     ) -> Any:
-        """发送请求并同步等待响应 data；离线/超时抛 LinkError，业务失败抛 RemoteError。"""
-        sock = self._sock
-        if sock is None or not self._online.is_set():
-            raise LinkError(f"hostlink offline (host={self.host}:{self.port})")
-        message = new_request(action_type, data=data, query_key=query_key, key=key)
-        inject_trace_context(message)
-        pending = _Pending()
-        request_id = message["id"]
-        with self._pending_lock:
-            self._pending[request_id] = pending
-        try:
-            with self._write_lock:
-                send_message(sock, message)
-            if not pending.event.wait(timeout or self.request_timeout):
-                raise LinkError(f"request timeout: {action_type} ({request_id[:8]})")
-        finally:
-            with self._pending_lock:
-                self._pending.pop(request_id, None)
-        response = pending.response or {}
-        if not response.get("ok"):
-            raise RemoteError(str(response.get("error") or "remote error"))
-        return response.get("data")
+        """Send a request and await its response without blocking a worker."""
+
+        return await self._request_async(
+            action_type,
+            data,
+            timeout,
+            query_key=query_key,
+            key=key,
+            require_online=True,
+        )
 
     def get_resource(
         self,
@@ -260,12 +317,10 @@ class HostLinkClient:
         return list(nodes or [])
 
     def ros_info(self, timeout: Optional[float] = None) -> RosNetworkInfo:
-        """拉取 host 的 ROS 组网协助信息（hello 后也可单独刷新）。"""
         data = self.request(ActionType.ROS_INFO, timeout=timeout)
         return RosNetworkInfo.from_dict((data or {}).get("ros") or data)
 
     def hello_ros_info(self) -> RosNetworkInfo:
-        """从 hello 缓存读 ROS 组网信息（connect_blocking 成功后可用）。"""
         return RosNetworkInfo.from_dict(self.hello_info.get("ros"))
 
     def _identity_payload(self) -> Dict[str, Any]:
@@ -277,163 +332,266 @@ class HostLinkClient:
             "device_ids": device_ids,
             "machine_name": self.machine_name,
             "role": "slave",
-            "pid": None,
             "protocol_version": PROTOCOL_VERSION,
             "capabilities": list(self.capabilities),
+            "devices": [dict(item) for item in self.device_descriptors],
         }
 
     def _refresh_hello(self) -> None:
         try:
-            data = self.request(ActionType.HELLO, data=self._identity_payload())
+            data = self._request(
+                ActionType.HELLO,
+                self._identity_payload(),
+                None,
+                require_online=True,
+            )
             self.hello_info = dict(data or {})
         except (LinkError, RemoteError):
             # The connection manager will send the latest capabilities on the
             # next reconnect.  A transient refresh failure must not kill it.
             logger.debug("[HostLink] capability hello refresh failed")
 
-    # ── 内部：连接管理 ────────────────────────────────────────
+    def _request(
+        self,
+        action_type: str,
+        data: Optional[Dict[str, Any]],
+        timeout: Optional[float],
+        *,
+        query_key: str = "",
+        key: str = "",
+        require_online: bool,
+    ) -> Any:
+        request_id, pending = self._begin_request(
+            action_type,
+            data,
+            query_key=query_key,
+            key=key,
+            require_online=require_online,
+        )
+        wait_timeout = self.request_timeout if timeout is None else float(timeout)
+        try:
+            try:
+                response = pending.wait(wait_timeout)
+            except FutureTimeoutError as exc:
+                raise LinkError(
+                    f"request timeout: {action_type} ({request_id[:8]})"
+                ) from exc
+        finally:
+            self._remove_pending(request_id, pending)
+        return self._response_data(response)
+
+    async def _request_async(
+        self,
+        action_type: str,
+        data: Optional[Dict[str, Any]],
+        timeout: Optional[float],
+        *,
+        query_key: str = "",
+        key: str = "",
+        require_online: bool,
+    ) -> Any:
+        request_id, pending = self._begin_request(
+            action_type,
+            data,
+            query_key=query_key,
+            key=key,
+            require_online=require_online,
+        )
+        wait_timeout = self.request_timeout if timeout is None else float(timeout)
+        try:
+            try:
+                response = await pending.wait_async(wait_timeout)
+            except TimeoutError as exc:
+                raise LinkError(
+                    f"request timeout: {action_type} ({request_id[:8]})"
+                ) from exc
+        finally:
+            self._remove_pending(request_id, pending)
+        return self._response_data(response)
+
+    def _begin_request(
+        self,
+        action_type: str,
+        data: Optional[Dict[str, Any]],
+        *,
+        query_key: str = "",
+        key: str = "",
+        require_online: bool,
+    ) -> tuple[str, _Pending]:
+        sock = self._sock
+        if sock is None or (require_online and not self.online):
+            raise LinkError(f"hostlink offline ({self.host}:{self.port})")
+        message = new_request(action_type, data=data, query_key=query_key, key=key)
+        inject_trace_context(message)
+        pending = _Pending()
+        request_id = str(message["id"])
+        with self._pending_lock:
+            self._pending[request_id] = pending
+        try:
+            with self._write_lock:
+                send_message(sock, message)
+        except OSError as exc:
+            self._remove_pending(request_id, pending)
+            raise LinkError(f"request send failed: {exc}") from exc
+        except Exception:
+            self._remove_pending(request_id, pending)
+            raise
+        return request_id, pending
+
+    def _remove_pending(self, request_id: str, pending: _Pending) -> None:
+        with self._pending_lock:
+            if self._pending.get(request_id) is pending:
+                self._pending.pop(request_id, None)
+
+    @staticmethod
+    def _response_data(response: Dict[str, Any]) -> Any:
+        if not response.get("ok"):
+            raise RemoteError(str(response.get("error") or "remote error"))
+        return response.get("data")
 
     def _run(self) -> None:
         backoff = 0.5
         while not self._stop.is_set():
             try:
                 self._connect_once()
-                backoff = 0.5  # 连上即重置退避
+                backoff = 0.5
                 self._heartbeat_loop()
             except (OSError, LinkError) as exc:
                 logger.debug(f"[HostLink] connection cycle ended: {exc}")
             self._set_online(False)
             self._teardown_socket()
-            if self._stop.is_set():
-                break
-            self._stop.wait(backoff)
-            backoff = min(backoff * 2, self.reconnect_max_backoff)
+            if not self._stop.is_set():
+                self._stop.wait(backoff)
+                backoff = min(backoff * 2, self.reconnect_max_backoff)
 
     def _connect_once(self) -> None:
         sock = socket.create_connection(
-            (self.host, self.port), timeout=self.connect_timeout
+            (self.host, self.port),
+            timeout=self.connect_timeout,
         )
-        sock.settimeout(None)  # 读超时交给 reader 线程阻塞读
+        sock.settimeout(None)
         self._sock = sock
+        self._connection_lost.clear()
         self._reader_thread = threading.Thread(
-            target=self._read_loop, args=(sock,), name="hostlink-reader", daemon=True
+            target=self._read_loop,
+            args=(sock,),
+            name="hostlink-reader",
+            daemon=True,
         )
         self._reader_thread.start()
-        # 握手（直接走 pending 机制之前，需要 online 未置位也能发）
-        message = new_request(
+        data = self._request(
             ActionType.HELLO,
-            data=self._identity_payload(),
+            self._identity_payload(),
+            self.connect_timeout,
+            require_online=False,
         )
-        pending = _Pending()
-        with self._pending_lock:
-            self._pending[message["id"]] = pending
-        try:
-            with self._write_lock:
-                send_message(sock, message)
-            if not pending.event.wait(self.connect_timeout):
-                raise LinkError("hello timeout")
-            response = pending.response or {}
-        finally:
-            with self._pending_lock:
-                self._pending.pop(message["id"], None)
-        if not response.get("ok"):
-            raise LinkError(f"hello rejected: {response.get('error')}")
-        self.hello_info = dict(response.get("data") or {})
+        self.hello_info = dict(data or {})
         assigned_node_id = str(self.hello_info.get("assigned_node_id") or "").strip()
         if assigned_node_id:
             with self._identity_lock:
                 self.node_id = assigned_node_id
         self._set_online(True)
-        logger.info(f"[HostLink] connected to {self.host}:{self.port}")
+        logger.info(
+            f"[HostLink] connected to {self.host}:{self.port}; "
+            f"devices={self.device_ids}"
+        )
 
     def _heartbeat_loop(self) -> None:
-        """周期 ping；失败/超时视为断线，交回 _run 重连。
-
-        ping 超时用 request_timeout（而非发送周期）：服务端连接内已并发分发，
-        正常负载下 ping 秒回；宽超时只兜底半开 TCP（对端悄然消失）的检测。
-        """
-        while not self._stop.is_set():
-            if self._stop.wait(self.heartbeat_interval):
-                return
-            self.request(ActionType.PING, timeout=self.request_timeout)
+        while not self._stop.wait(self.heartbeat_interval):
+            if self._connection_lost.is_set():
+                raise LinkError("connection closed")
+            payload: Optional[Dict[str, Any]] = None
+            if self.heartbeat_payload_provider is not None:
+                try:
+                    payload = self.heartbeat_payload_provider()
+                except Exception:  # noqa: BLE001 - 状态采集不能中断重连
+                    logger.exception("[HostLink] heartbeat payload collection failed")
+            self.request(ActionType.PING, data=payload, timeout=self.request_timeout)
 
     def _read_loop(self, sock: socket.socket) -> None:
-        reader = LineReader(sock)  # 见 protocol.LineReader：makefile 与 timeout 不兼容
+        reader = LineReader(sock)
         try:
-            while True:
+            while not self._stop.is_set():
                 message = read_message(reader)
                 if message is None:
                     break
-                kind = message.get("kind")
-                if kind == "resp":
-                    request_id = str(message.get("id") or "")
-                    with self._pending_lock:
-                        pending = self._pending.get(request_id)
-                    if pending is not None:
-                        pending.response = message
-                        pending.event.set()
-                elif kind == "req":
-                    threading.Thread(
-                        target=self._serve_incoming,
-                        args=(sock, message),
-                        daemon=True,
-                        name="hostlink-inbound-request",
-                    ).start()
-        except (LinkError, OSError):
-            pass
+                if message.get("kind") == "req":
+                    try:
+                        self._rpc_executor.submit(
+                            self._handle_incoming_request,
+                            sock,
+                            message,
+                        )
+                    except RuntimeError:
+                        break
+                    continue
+                if message.get("kind") != "resp":
+                    continue
+                request_id = str(message.get("id") or "")
+                with self._pending_lock:
+                    pending = self._pending.get(request_id)
+                if pending is not None:
+                    pending.resolve(message)
+        except (OSError, LinkError) as exc:
+            logger.debug(f"[HostLink] reader stopped: {exc}")
         finally:
             reader.close()
+            self._connection_lost.set()
             self._set_online(False)
-            # 唤醒所有等待者（以离线错误收场，避免卡满超时）
             with self._pending_lock:
-                for pending in self._pending.values():
-                    if pending.response is None:
-                        pending.response = {"ok": False, "error": "connection closed"}
-                    pending.event.set()
+                pending_items = list(self._pending.values())
+            for pending in pending_items:
+                pending.resolve({"ok": False, "error": "connection closed"})
 
-    def _serve_incoming(
-        self, sock: socket.socket, message: Dict[str, Any]
+    def _handle_incoming_request(
+        self,
+        sock: socket.socket,
+        message: Dict[str, Any],
     ) -> None:
         request_id = str(message.get("id") or "")
-        action_type = str(message.get("action_type") or "")
-        raw_data = message.get("data") or {}
-        data = raw_data if isinstance(raw_data, dict) else {}
-        with self._handlers_lock:
-            handler = self._handlers.get(action_type)
-        if handler is None:
+        if message.get("v") != PROTOCOL_VERSION:
             response = new_response(
                 request_id,
                 False,
-                error=f"unknown action_type on slave: {action_type}",
+                error=f"unsupported protocol version: {message.get('v')!r}",
             )
         else:
-            parent = extract_trace_context(message)
-            with span(
-                "hostlink.handle",
-                kind="server",
-                parent_context=parent,
-                attributes={
-                    "rpc.system": "hostlink",
-                    "rpc.method": action_type,
-                },
-            ):
-                try:
-                    result = handler(dict(data))
-                except Exception as exc:  # noqa: BLE001 - wire errors use ok=false
-                    record_exception(exc)
-                    logger.exception(
-                        "[HostLink] Slave handler %s failed", action_type
-                    )
-                    response = new_response(request_id, False, error=str(exc))
-                else:
-                    response = new_response(request_id, True, data=result)
-                inject_trace_context(response)
+            action = str(message.get("action_type") or "")
+            with self._handlers_lock:
+                handler = self.handlers.get(action)
+            if handler is None:
+                response = new_response(
+                    request_id,
+                    False,
+                    error=f"unknown action_type on slave: {action}",
+                )
+            else:
+                raw_data = message.get("data")
+                data = raw_data if isinstance(raw_data, dict) else {}
+                parent = extract_trace_context(message)
+                with span(
+                    "hostlink.handle",
+                    kind="server",
+                    parent_context=parent,
+                    attributes={
+                        "rpc.system": "hostlink",
+                        "rpc.method": action,
+                    },
+                ):
+                    try:
+                        result = handler(dict(data))
+                    except Exception as exc:  # noqa: BLE001 - RPC 必须返回明确错误
+                        record_exception(exc)
+                        logger.warning(f"[HostLink] incoming {action} failed: {exc}")
+                        response = new_response(request_id, False, error=str(exc))
+                    else:
+                        response = new_response(request_id, True, result)
+                    inject_trace_context(response)
         try:
             with self._write_lock:
-                if sock is self._sock:
-                    send_message(sock, response)
+                send_message(sock, response)
         except OSError:
-            pass
+            self._connection_lost.set()
 
     def _teardown_socket(self) -> None:
         sock, self._sock = self._sock, None
@@ -458,11 +616,9 @@ class HostLinkClient:
         if changed and self.on_status_change is not None:
             try:
                 self.on_status_change(value)
-            except Exception:  # noqa: BLE001 - 回调故障不影响通路
-                logger.exception("[HostLink] on_status_change callback failed")
+            except Exception:  # noqa: BLE001 - observer must not kill reconnect
+                logger.exception("[HostLink] status callback failed")
 
-
-# ── 进程级单例（slave 主流程注册，设备节点取用） ───────────────
 
 _client_lock = threading.Lock()
 _client: Optional[HostLinkClient] = None
@@ -479,4 +635,8 @@ def get_hostlink_client() -> Optional[HostLinkClient]:
         return _client
 
 
-__all__ = ["HostLinkClient", "get_hostlink_client", "set_hostlink_client"]
+__all__ = [
+    "HostLinkClient",
+    "get_hostlink_client",
+    "set_hostlink_client",
+]

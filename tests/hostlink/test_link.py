@@ -1,12 +1,15 @@
 """端到端：真实 localhost TCP 上的握手、心跳在线监控、请求关联与重连。"""
 
+import asyncio
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from unilabos.hostlink.client import HostLinkClient
 from unilabos.hostlink.protocol import ActionType, LinkError, RemoteError
+from unilabos.hostlink.ros_assist import RosNetworkInfo
 from unilabos.hostlink.server import HostLinkServer
 
 
@@ -50,7 +53,14 @@ class TestHandshakeAndOnline:
             assert peers[0]["machine_name"] == "slave-t"
             assert peers[0]["role"] == "slave"
             assert peers[0]["protocol_version"] == 1
-            assert peers[0]["capabilities"] == ["material-query", "ros-assist"]
+            assert peers[0]["capabilities"] == [
+                "material-query",
+                "ros-assist",
+                "device-discovery",
+                "device-rpc",
+                "service-rpc",
+                "topic-pubsub",
+            ]
             assert peers[0]["online"] is True
         finally:
             client.close()
@@ -350,6 +360,104 @@ class TestPeersRestEndpoint:
             assert body["client"]["device_ids"] == ["pump-a"]
         finally:
             set_hostlink_client(None)
+            client.close()
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+class TestDeviceDiscoveryAndRpc:
+    """hostlink backend 扩展：设备发现快照、并发 RPC、asyncio 双向请求。"""
+
+    def test_hello_discovers_slave_devices_and_returns_ros_policy(self, server):
+        server.hello_payload = {
+            "host_id": "host-a",
+            "ros": RosNetworkInfo(
+                domain_id=42,
+                automatic_discovery_range="OFF",
+                static_peers=["127.0.0.1"],
+            ).to_dict(),
+        }
+        client = _client(
+            server,
+            machine_name="slave-a",
+            device_ids=["pump-2", "pump-1", "pump-1"],
+        )
+        try:
+            assert client.connect_blocking(timeout=5)
+            assert client.hello_info["host_id"] == "host-a"
+            assert client.hello_ros_info().domain_id == 42
+            assert client.ros_info().static_peers == ["127.0.0.1"]
+            assert _wait_until(lambda: server.has_device("pump-1"))
+            assert server.devices()["pump-2"]["machine_name"] == "slave-a"
+            peer = server.peers()[0]
+            assert peer["node_id"] == "device:pump-1"
+            assert peer["device_ids"] == ["pump-1", "pump-2"]
+            assert peer["online"] is True
+        finally:
+            client.close()
+
+    def test_slow_request_does_not_block_ping_on_the_same_connection(self, server):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow(_data, _peer):
+            entered.set()
+            assert release.wait(timeout=2)
+            return {"done": True}
+
+        server.register_handler("test.slow", slow)
+        client = _client(server, heartbeat_interval=10)
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            assert client.connect_blocking(timeout=5)
+            future = executor.submit(client.request, "test.slow")
+            assert entered.wait(timeout=1)
+            assert client.request(ActionType.PING, timeout=0.5)["pong"] is True
+            release.set()
+            assert future.result(timeout=1) == {"done": True}
+        finally:
+            release.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            client.close()
+
+    def test_async_requests_work_in_both_directions(self, server):
+        server.register_handler(
+            "test.host_echo",
+            lambda data, _peer: {"host": data["value"]},
+        )
+        client = _client(server, device_ids=["async-device"], heartbeat_interval=10)
+        client.register_handler(
+            "test.slave_echo",
+            lambda data: {"slave": data["value"]},
+        )
+        try:
+            assert client.connect_blocking(timeout=5)
+
+            async def scenario() -> tuple:
+                return await asyncio.gather(
+                    client.request_async(
+                        "test.host_echo",
+                        {"value": "to-host"},
+                    ),
+                    server.request_device_async(
+                        "async-device",
+                        "test.slave_echo",
+                        {"value": "to-slave"},
+                        timeout=2.0,
+                    ),
+                )
+
+            host_result, slave_result = asyncio.run(scenario())
+            assert host_result == {"host": "to-host"}
+            assert slave_result == {"slave": "to-slave"}
+        finally:
             client.close()
 
 

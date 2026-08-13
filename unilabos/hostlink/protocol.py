@@ -20,6 +20,9 @@ host-slave 共用一套语义：
 心跳与握手也是普通请求（``ping`` / ``hello``），不额外引入帧类型。
 ``hello.data.device_ids`` 是 Slave 启动图内所有 ``type=device`` 节点的全局
 唯一 ID 集合，Host 优先用它识别逻辑 Slave；旧客户端缺失时才使用 node_id / machine_name。
+
+ROS2 模式只使用控制类消息做发现协助；独立 hostlink backend 在同一条连接上
+额外承载设备 RPC / 状态 / Topic / Service / 资源同步（见 ``ActionType``）。
 """
 
 from __future__ import annotations
@@ -28,6 +31,8 @@ import json
 import socket
 import uuid
 from typing import Any, Dict, Optional
+
+from unilabos.device_runtime.topic import message_to_value
 
 PROTOCOL_VERSION = 1
 
@@ -43,6 +48,18 @@ class ActionType:
     MATERIAL = "material"  # 物料/资源查询（query_key: uuid|id，with_children 在 data）
     DEVICE = "device"  # 设备信息查询（预留，形状同 material）
     ROS_INFO = "ros_info"  # 单独拉取 ROS 组网协助信息
+    # ── hostlink backend（无 ROS 分布式运行时）扩展动作 ──
+    DEVICE_CALL = "device.call"  # 下发设备 action（同步或异步启动）
+    DEVICE_STATE = "device.state"  # Slave 上报设备状态快照
+    SERVICE_CALL = "service.call"  # Service/Client 双向调用
+    ACTION_FEEDBACK = "action.feedback"  # 异步 action 的 feedback 推送
+    ACTION_CANCEL = "action.cancel"  # 取消进行中的 action
+    RESOURCE_UPDATE = "resource.update"  # 资源/物料更新（含 UUID 同步）
+    RESOURCE_GET = "resource.get"  # 资源/物料查询
+    TOPIC_PUBLISH = "topic.publish"  # Publisher → 对端转发
+    TOPIC_SUBSCRIBE = "topic.subscribe"  # 订阅对端 topic
+    TOPIC_UNSUBSCRIBE = "topic.unsubscribe"  # 退订
+    TOPIC_DELIVER = "topic.deliver"  # 订阅数据投递
 
 
 class LinkError(Exception):
@@ -92,9 +109,18 @@ def new_response(
 
 
 def encode_frame(message: Dict[str, Any]) -> bytes:
-    """信封 → NDJSON 帧；超限抛 LinkError（发送端自检）。"""
+    """信封 → NDJSON 帧；超限抛 LinkError（发送端自检）。
+
+    ``default=message_to_value`` 允许 ROS message / dataclass / pydantic 模型
+    等结构按 JSON 传输，调用端按声明类型恢复（hostlink backend 依赖此能力）。
+    """
     raw = (
-        json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            message,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=message_to_value,
+        ).encode("utf-8")
         + b"\n"
     )
     if len(raw) > MAX_FRAME_BYTES:
@@ -166,9 +192,9 @@ def read_message(reader) -> Optional[Dict[str, Any]]:
         raise LinkError("truncated frame (no trailing newline)")
     try:
         message = json.loads(line)
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LinkError(f"invalid json frame: {exc}") from exc
-    if not isinstance(message, dict) or "kind" not in message:
+    if not isinstance(message, dict) or message.get("kind") not in {"req", "resp"}:
         raise LinkError("invalid envelope: missing kind")
     return message
 

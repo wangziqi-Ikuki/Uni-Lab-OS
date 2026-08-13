@@ -7,6 +7,8 @@ class BasicConfig:
     # HostNode 运行时实例名；同时作为资源根 id/name 与 /devices/<name>/... ROS 路径。
     # 仅支持字母、数字、下划线，且不能以数字开头。注册表设备类型仍固定为 host_node。
     host_node_name = "host_node"
+    port = 8002  # 管理端 HTTP/Web API 与主微前端端口
+    disable_browser = False  # 只禁止自动打开浏览器，不停止管理端服务
 
 
 # WebSocket配置，一般无需调整

@@ -32,6 +32,23 @@ from unilabos.config.config import BasicConfig, resolve_host_node_name
 from unilabos.utils.type_check import TypeEncoder
 
 
+def _init_rclpy(args: List[str], domain_id: Optional[int]) -> None:
+    """Initialize ROS with an explicit domain when supported by rclpy."""
+
+    if rclpy.ok():
+        logger.info("[ROS] rclpy already initialized, reusing context")
+        return
+    if domain_id is not None:
+        # Also populate the environment for child processes and older rclpy
+        # versions that do not accept the domain_id keyword.
+        os.environ["ROS_DOMAIN_ID"] = str(domain_id)
+    try:
+        rclpy.init(args=args, domain_id=domain_id)
+    except TypeError:
+        # Older rclpy builds read ROS_DOMAIN_ID from the environment only.
+        rclpy.init(args=args)
+
+
 def exit() -> None:
     """关闭ROS节点和资源"""
     host_instance = HostNode.get_instance()
@@ -75,10 +92,8 @@ def main(
     setup_host_network_service()
 
     # Support restart - check if rclpy is already initialized
-    if not rclpy.ok():
-        rclpy.init(args=rclpy_init_args)
-    else:
-        logger.info("[ROS] rclpy already initialized, reusing context")
+    raw_domain_id = os.environ.get("ROS_DOMAIN_ID", "").strip()
+    _init_rclpy(rclpy_init_args, int(raw_domain_id) if raw_domain_id else None)
     executor = rclpy.__executor = MultiThreadedExecutor(
         num_threads=max(os.cpu_count() * 4, 48)
     )
@@ -175,12 +190,7 @@ def slave(
     )
 
     # 1. 初始化 ROS2（domain_id=None 时 rclpy 回退环境变量/默认域）
-    if not rclpy.ok():
-        try:
-            rclpy.init(args=rclpy_init_args, domain_id=hostlink_domain_id)
-        except TypeError:
-            # 旧版 rclpy 无 domain_id 形参：环境变量路径已在上面套用
-            rclpy.init(args=rclpy_init_args)
+    _init_rclpy(rclpy_init_args, hostlink_domain_id)
     executor = rclpy.__executor
     if not executor:
         executor = rclpy.__executor = MultiThreadedExecutor(

@@ -260,6 +260,7 @@ def device(
     available_sites: Optional[List[Dict[str, Any]]] = None,
     model: Optional[Dict[str, Any]] = None,
     device_type: str = "python",
+    supported_backends: Optional[List[str]] = None,
     hardware_interface: Optional[HardwareInterface] = None,
     metadata: Optional[Dict[str, Any]] = None,
 ):
@@ -286,6 +287,7 @@ def device(
         available_sites: 设备可用 Site 的初始化定义，不包含实例 UUID/占用关系
         model: 可选的 3D 模型配置
         device_type: 设备实现类型 ("python" / "ros2")
+        supported_backends: 可运行该驱动的 backend 名称列表
         hardware_interface: 硬件通信接口 (HardwareInterface)
         metadata: 设备扩展元数据，如供应商、规格、容量、孔位数等
     """
@@ -333,6 +335,7 @@ def device(
         "available_sites": normalize_available_sites(available_sites),
         "model": model,
         "device_type": device_type,
+        "supported_backends": list(supported_backends or []),
         "hardware_interface": (hardware_interface.model_dump(exclude_none=True) if hardware_interface else None),
         "metadata": dict(metadata or {}),
     }

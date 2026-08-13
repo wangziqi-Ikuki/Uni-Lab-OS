@@ -157,6 +157,13 @@ def test_startup_arguments_switch_to_formal_backend() -> None:
         )
     )
 
+    # main() 在使用前先经 resolve_backend_selection 回填默认桥；
+    # ros2 backend 默认包含 websocket + fastapi。
+    from unilabos.app.backend import resolve_backend_selection
+
+    selection = resolve_backend_selection(args["backend"], args.get("app_bridges"))
+    args["app_bridges"] = list(selection.app_bridges)
+
     mode = configure_material_startup(args)
 
     assert HTTPConfig.material_source == "backend"
