@@ -5,6 +5,7 @@ from unilabos.registry.registry import lab_registry
 from unilabos.ros.device_node_wrapper import ros2_device_node
 from unilabos.ros.nodes.base_device_node import ROS2DeviceNode, DeviceInitError
 from unilabos.resources.resource_tracker import ResourceDictInstance
+from unilabos.resources.device_site_adapter import apply_device_available_sites
 from unilabos.utils import logger
 from unilabos.utils.exception import DeviceClassInvalid
 from unilabos.utils.import_manager import default_manager
@@ -26,6 +27,7 @@ def initialize_device_from_dict(device_id, device_config: ResourceDictInstance) 
     """
     d = None
     device_class_config = device_config.res_content.klass
+    registry_name = device_class_config if isinstance(device_class_config, str) else ""
     registry_entry = {}
     uid = device_config.res_content.uuid
     if isinstance(device_class_config, str):  # 如果是字符串，则直接去lab_registry中查找，获取class
@@ -36,6 +38,7 @@ def initialize_device_from_dict(device_id, device_config: ResourceDictInstance) 
                 f"Device [{device_id}] class {device_class_config} not found. {device_config}"
             )
         registry_entry = lab_registry.device_type_registry[device_class_config]
+        apply_device_available_sites(device_config, registry_entry, registry_name)
         device_class_config = registry_entry["class"]
     elif isinstance(device_class_config, dict):
         raise DeviceClassInvalid(

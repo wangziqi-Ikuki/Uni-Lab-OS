@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+from uuid import uuid4
+
+from pylabrobot.resources import Coordinate, Rotation
+from pylabrobot import serializer as plr_serializer
+
+from unilabos.resources.container import RegularContainer
+from unilabos.resources.extra_keys import EXTRA_TEMPLATE_NAME
+from unilabos.resources.resource_tracker import (
+    RESOURCE_ROOT_FIELDS,
+    TRACKER_STATE_KEYS,
+    ResourceDict,
+    ResourceDictInstance,
+    ResourceTreeSet,
+    assemble_tracker_state,
+)
+
+
+def _resource_payload(**overrides):
+    payload = {
+        "id": "beaker",
+        "uuid": str(uuid4()),
+        "name": "beaker",
+        "type": "container",
+        "class": "",
+        "config": {"type": "RegularContainer"},
+        "data": {},
+        "extra": {},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_tracker_state_is_promoted_from_data_to_root():
+    resource = ResourceDict.model_validate(
+        _resource_payload(
+            data={
+                "thing": "beaker_volume_tracker",
+                "max_volume": 100.0,
+                "liquids": [["water", 30.0]],
+                "liquid_history": [["water", 30.0]],
+                "unknown_counter": 0,
+            }
+        )
+    )
+
+    assert resource.liquids == [["water", 30.0]]
+    assert resource.liquid_history == [["water", 30.0]]
+    assert resource.unknown_counter == 0
+    assert resource.data == {"thing": "beaker_volume_tracker", "max_volume": 100.0}
+    assert set(TRACKER_STATE_KEYS) <= set(RESOURCE_ROOT_FIELDS)
+
+
+def test_root_tracker_state_wins_and_roundtrips_to_plr_shape():
+    resource = ResourceDict.model_validate(
+        _resource_payload(
+            data={
+                "max_volume": 100.0,
+                "liquids": [["stale", 1.0]],
+                "liquid_history": [["stale", 1.0]],
+                "unknown_counter": 9,
+            },
+            liquids=[],
+            liquid_history=[],
+            unknown_counter=0,
+        )
+    )
+
+    assert resource.liquids == []
+    assert resource.liquid_history == []
+    assert resource.unknown_counter == 0
+    assert assemble_tracker_state(resource) == {
+        "max_volume": 100.0,
+        "liquids": [],
+        "liquid_history": [],
+        "unknown_counter": 0,
+    }
+
+    nested = ResourceDictInstance(resource).get_plr_nested_dict()
+    assert nested["data"] == assemble_tracker_state(resource)
+    assert all(state_key not in nested for state_key in TRACKER_STATE_KEYS)
+
+
+def test_non_container_keeps_tracker_roots_none():
+    resource = ResourceDict.model_validate(
+        _resource_payload(type="tip_spot", data={"tip_state": {"has_tip": True}})
+    )
+
+    assert resource.liquids is None
+    assert resource.liquid_history is None
+    assert resource.unknown_counter is None
+    assert assemble_tracker_state(resource) == {"tip_state": {"has_tip": True}}
+
+
+def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatch):
+    container = RegularContainer(
+        name="beaker",
+        size_x=10,
+        size_y=10,
+        size_z=20,
+        max_volume=100.0,
+    )
+    container.tracker.add_liquid("water", 50.0)
+    container.tracker.add_liquid(None, 10.0)
+    container.tracker.remove_liquid(20.0)
+    container.unilabos_extra = {EXTRA_TEMPLATE_NAME: "BeakerTemplate"}
+
+    tree = ResourceTreeSet.from_plr_resources([container], known_newly_created=True)
+    root = tree.root_nodes[0].res_content
+    original_state = container.serialize_state()
+
+    assert root.liquids == original_state["liquids"]
+    assert root.liquid_history == original_state["liquid_history"]
+    assert root.unknown_counter == original_state["unknown_counter"]
+    assert all(state_key not in root.data for state_key in TRACKER_STATE_KEYS)
+    assert root.template_name == "BeakerTemplate"
+    assert EXTRA_TEMPLATE_NAME not in root.extra
+
+    monkeypatch.setattr("unilabos.resources.resource_tracker.register", lambda: None)
+    original_deserialize = plr_serializer.deserialize
+
+    def deserialize_geometry_without_backend_scan(value, allow_marshal=False):
+        if isinstance(value, dict) and value.get("type") == "Coordinate":
+            return Coordinate(value["x"], value["y"], value["z"])
+        if isinstance(value, dict) and value.get("type") == "Rotation":
+            return Rotation(value["x"], value["y"], value["z"])
+        return original_deserialize(value, allow_marshal=allow_marshal)
+
+    monkeypatch.setattr(plr_serializer, "deserialize", deserialize_geometry_without_backend_scan)
+    restored = tree.to_plr_resources(skip_devices=False)[0]
+    assert restored.serialize_state() == original_state
+    assert restored.unilabos_extra[EXTRA_TEMPLATE_NAME] == "BeakerTemplate"

@@ -2,7 +2,16 @@ import copy
 import inspect
 import traceback
 import uuid
-from pydantic import BaseModel, field_serializer, field_validator, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    ValidationError,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from pydantic import Field
 from typing import List, Tuple, Any, Dict, Literal, Optional, cast, TYPE_CHECKING, Union
 
@@ -13,18 +22,25 @@ from unilabos.config.config import (
     DEFAULT_HOST_NODE_NAME,
     HOST_NODE_REGISTRY_NAME,
 )
+from unilabos.resources.bioyond.state import migrate_bioyond_extra_to_data
+from unilabos.resources.extra_keys import (
+    EXTRA_SAMPLE_UUID,
+    EXTRA_SITES,
+    EXTRA_TEMPLATE_NAME,
+    EXTRA_UNILABOS_SAMPLE_UUID,
+    FRONTEND_POSE_EXTRA,
+)
 from unilabos.resources.plr_additional_res_reg import register
+from unilabos.resources.resource_state import (
+    load_all_state_with_unilabos,
+    serialize_all_state_with_unilabos,
+)
 from unilabos.utils.log import logger
 
 if TYPE_CHECKING:
     from unilabos.devices.workstation.workstation_base import WorkstationBase
     from pylabrobot.resources import Resource as PLRResource
 
-
-EXTRA_CLASS = "unilabos_resource_class"
-FRONTEND_POSE_EXTRA = "unilabos_frontend_pose_extra"
-EXTRA_SAMPLE_UUID = "sample_uuid"
-EXTRA_UNILABOS_SAMPLE_UUID = "unilabos_sample_uuid"
 
 # 函数参数名常量 - 用于自动注入 sample_uuids 列表
 PARAM_SAMPLE_UUIDS = "sample_uuids"
@@ -111,25 +127,196 @@ class ResourceDictPosition(BaseModel):
 
 
 class ResourceSiteType(TypedDict, total=False):
-    """Carrier site metadata exposed at the ResourceDict root.
+    """物料根字段 ``sites`` 中的规范 Site 结构。"""
 
-    ``label`` is the cross-system semantic identity, while ``uuid`` is the
-    stable row/object identity.  ``index`` preserves the key used by PLR
-    ``Carrier.sites`` when it is not simply a contiguous zero-based range.
-    Extra site keys are accepted by :class:`ResourceDict` for forward
-    compatibility with the 2D/3D site protocol.
-    """
-
+    schema_version: Literal[1]
     uuid: str
+    template_name: str
+    material_uuid: str
     index: Union[int, str]
     label: str
     visible: bool
-    occupied_by: Optional[str]
-    position: ResourceDictPositionObjectType
-    size: ResourceDictPositionSizeType
+    occupied_material_uuid: Optional[str]
+    position_x: float
+    position_y: float
+    position_z: float
+    width: float
+    length: float
+    depth: float
+    rotation_x: float
+    rotation_y: float
+    rotation_z: float
     content_type: List[str]
+    allowed_resource_template_uuids: List[str]
     parent_link: str
-    rotation: ResourceDictPositionObjectType
+    description: str
+    meta_data: Dict[str, Any]
+
+
+class ResourceSite(BaseModel):
+    """严格的载架 Site 协议模型。
+
+    Site 的位置、尺寸和旋转全部是 Site 根字段。旧版嵌套的
+    ``position/size/rotation`` 仅在反序列化时迁移，规范序列化不会再输出。
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+        validate_assignment=True,
+        validate_default=True,
+        allow_inf_nan=False,
+    )
+
+    schema_version: Literal[1] = 1
+    uuid: str
+    template_name: str
+    material_uuid: str
+    index: Union[int, str]
+    label: str
+    visible: bool = True
+    occupied_material_uuid: Optional[str] = None
+    position_x: float = 0.0
+    position_y: float = 0.0
+    position_z: float = 0.0
+    width: float = Field(default=0.0, ge=0.0)
+    length: float = Field(default=0.0, ge=0.0)
+    depth: float = Field(default=0.0, ge=0.0)
+    rotation_x: float = 0.0
+    rotation_y: float = 0.0
+    rotation_z: float = 0.0
+    content_type: List[str] = Field(default_factory=list)
+    allowed_resource_template_uuids: List[str] = Field(default_factory=list)
+    parent_link: str = ""
+    description: str = ""
+    meta_data: Dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_shape(cls, value: Any, info: ValidationInfo):
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError("Site 必须是对象")
+
+        site = copy.deepcopy(value)
+        is_legacy = "schema_version" not in site
+
+        def promote_xyz(source_key: str, target_prefix: str = "") -> None:
+            nested = site.pop(source_key, None)
+            if nested is None:
+                return
+            if not isinstance(nested, dict):
+                raise ValueError(f"Site.{source_key} 必须是对象")
+            for axis in ("x", "y", "z"):
+                if axis not in nested:
+                    continue
+                target = f"{target_prefix}{axis}"
+                if target in site and float(site[target]) != float(nested[axis]):
+                    raise ValueError(f"Site.{target} 与旧字段 {source_key}.{axis} 冲突")
+                site.setdefault(target, nested[axis])
+
+        promote_xyz("position", "position_")
+        promote_xyz("rotation", "rotation_")
+
+        size = site.pop("size", None)
+        if size is not None:
+            if not isinstance(size, dict):
+                raise ValueError("Site.size 必须是对象")
+            size_mapping = {
+                "width": "width",
+                "height": "length",
+                "length": "length",
+                "depth": "depth",
+            }
+            for old_key, target in size_mapping.items():
+                if old_key not in size:
+                    continue
+                if target in site and float(site[target]) != float(size[old_key]):
+                    raise ValueError(f"Site.{target} 与旧字段 size.{old_key} 冲突")
+                site.setdefault(target, size[old_key])
+
+        occupied_by = site.pop("occupied_by", None)
+        if occupied_by:
+            occupied_by = str(occupied_by)
+            occupied_uuid = site.get("occupied_material_uuid")
+            if occupied_uuid and str(occupied_uuid) != occupied_by:
+                raise ValueError("occupied_by 与 occupied_material_uuid 冲突")
+            try:
+                resolved = str(uuid.UUID(occupied_by))
+            except (ValueError, AttributeError):
+                lookup = (info.context or {}).get("material_uuid_by_name", {})
+                resolved = lookup.get(occupied_by)
+                if not resolved:
+                    raise ValueError(f"旧 Site.occupied_by={occupied_by!r} 无法唯一解析为物料 UUID")
+            site["occupied_material_uuid"] = resolved
+
+        # 旧协议允许扩展键；迁移时显式收进 meta_data，规范 v1 输入则严格拒绝未知键。
+        known = set(cls.model_fields)
+        if is_legacy:
+            legacy_fields = {key: site.pop(key) for key in list(site) if key not in known}
+            if legacy_fields:
+                metadata = site.get("meta_data")
+                if metadata is None:
+                    metadata = {}
+                if not isinstance(metadata, dict):
+                    raise ValueError("Site.meta_data 必须是对象")
+                metadata = copy.deepcopy(metadata)
+                existing = metadata.get("legacy_fields")
+                if existing is not None and not isinstance(existing, dict):
+                    raise ValueError("Site.meta_data.legacy_fields 必须是对象")
+                metadata["legacy_fields"] = {**(existing or {}), **legacy_fields}
+                site["meta_data"] = metadata
+
+        return site
+
+    @field_validator("uuid", "template_name", "material_uuid", "label")
+    @classmethod
+    def _require_non_empty_string(cls, value: str, info: ValidationInfo) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Site.{info.field_name} 不能为空")
+        return value.strip()
+
+    @field_validator("occupied_material_uuid")
+    @classmethod
+    def _normalize_occupied_uuid(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Site.occupied_material_uuid 必须是非空字符串或 null")
+        return value.strip()
+
+    @field_validator("index")
+    @classmethod
+    def _validate_index(cls, value: Union[int, str]) -> Union[int, str]:
+        if isinstance(value, bool):
+            raise ValueError("Site.index 不能是布尔值")
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("Site.index 不能为空")
+        return value
+
+    @field_validator("content_type", "allowed_resource_template_uuids")
+    @classmethod
+    def _normalize_string_list(cls, values: List[str], info: ValidationInfo) -> List[str]:
+        result: List[str] = []
+        seen: set[str] = set()
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Site.{info.field_name} 只能包含非空字符串")
+            normalized = value.strip()
+            key = normalized.casefold()
+            if key not in seen:
+                result.append(normalized)
+                seen.add(key)
+        return result
+
+    @model_validator(mode="after")
+    def _validate_references(self) -> "ResourceSite":
+        if self.occupied_material_uuid == self.material_uuid:
+            raise ValueError("Site 不能承载拥有该 Site 的物料本身")
+        return self
 
 
 class ResourceDictType(TypedDict):
@@ -151,21 +338,17 @@ class ResourceDictType(TypedDict):
     machine_name: str
     barcode: str
     barcode_symbology: str
+    template_name: str
+    position: ResourceDictPositionObjectType
     sites: Optional[List[ResourceSiteType]]
     liquids: Optional[List[Any]]
     liquid_history: Optional[List[Any]]
     unknown_counter: Optional[int]
 
 
-# 液体状态（fork VolumeTracker.serialize()）中属于物质面的键：由漏斗从 data 提升为根字段，
-# 表化映射 liquids↔current_substance、liquid_history↔substance_history、unknown_counter 随
-# 历史持久化；max_volume/thing 是规格面/冗余，留在 data。见 unilab-edge-ui/docs/protocol/cloud-mapping.md §7。
+# PLR Container.serialize_state() 中属于物质运行态的字段。它们像 barcode 一样
+# 在 ResourceDict 中只保留根字段；max_volume/thing 仍留在 data，分别表示规格和冗余标识。
 TRACKER_STATE_KEYS = ("liquids", "liquid_history", "unknown_counter")
-
-# PLR config/serialization 中需要提升为 ResourceDict 根字段的字段族。barcode 在
-# PLR 中是一个结构体，拆成两个根字段；sites 保持 sites[] 结构并从 config 移出。
-# HostNode 等只看根级 dump 的合并路径也使用这组常量刷新字段。
-PLR_CONFIG_ROOT_KEYS = ("barcode", "barcode_symbology", "sites")
 
 
 # 统一的资源字典模型，parent 自动序列化为 parent_uuid，children 不序列化
@@ -186,47 +369,166 @@ class ResourceDict(BaseModel):
     pose: ResourceDictPosition = Field(description="Resource position", default_factory=ResourceDictPosition)
     config: Dict[str, Any] = Field(description="Resource configuration")
     data: Dict[str, Any] = Field(description="Resource data, eg: container liquid data")
-    extra: Dict[str, Any] = Field(description="Extra data, eg: slot index")
+    extra: Dict[str, Any] = Field(description="UniLab communication and conversion metadata")
     machine_name: str = Field(description="Machine this resource belongs to", default="")
     # 由pylabrobot序列化到config，由 get_resource_instance_from_dict 统一提升到此根字段并移出 config
     barcode: str = Field(description="Material barcode", default="")  #
     # 条码码制（PLR Barcode.symbology，如 "Code 128"）；与 barcode 一同从 config 提升，回写时组装回 PLR Barcode dict
     barcode_symbology: str = Field(description="Barcode symbology / 码制", default="")
-    # 载架位点。ItemizedCarrier.serialize() 原生输出 sites[]；标准 PLR Carrier 则把
-    # ResourceHolder 存在 Carrier.sites 中、Resource.serialize() 不会输出该属性。
-    # from_plr_resources 会统一抽取两种来源，并确保每个 site 带稳定 uuid；老形态
-    # config.sites 由唯一漏斗提升到此处。None 表示该资源没有 sites，[] 表示有定义但为空。
-    sites: Optional[List[Dict[str, Any]]] = Field(description="Carrier site definitions / 载架位点", default=None)
-    # 液体状态（PLR Container.serialize_state() = fork VolumeTracker.serialize()）落在 data 中，
-    # 由 get_resource_instance_from_dict 统一把物质面三键提升到根字段并移出 data（TRACKER_STATE_KEYS）；
-    # None 表示非容器/无液体状态（区别于空容器的 []/0）。回 PLR 时经 assemble_tracker_state 组装还原。
-    # liquids=当前组成（history 的派生值）；liquid_history=只追加增量记账（事实源，(name,+v) 加液、
-    # (None,-v) 按比例移除）；unknown_counter=UnknownN 命名计数器（不随历史持久化会导致重放重号）。
-    liquids: Optional[List[Any]] = Field(description="Container current liquids [(name|None, volume), ...]", default=None)
-    liquid_history: Optional[List[Any]] = Field(
-        description="Container liquid event history [(name|None, ±volume), ...]", default=None
+    # Edge 模板稳定名称；PLR 边界使用 ``unilabos_template_name`` 注入。
+    template_name: str = Field(description="Edge resource template name", default="")
+    # 对外协议的根级位置；pose 暂时保留给现有 2D/3D 消费者，两者必须一致。
+    position: ResourceDictPositionObject = Field(
+        description="Resource root position", default_factory=ResourceDictPositionObject
     )
-    unknown_counter: Optional[int] = Field(description="UnknownN naming counter for unnamed liquids", default=None)
+    # Site 是物料根字段，Site 自身的几何字段也全部扁平化。
+    sites: Optional[List[ResourceSite]] = Field(description="Carrier site definitions / 载架位点", default=None)
+    # VolumeTracker 物质运行态从 data 提升到根字段。None 表示非容器，[]/0 表示空容器。
+    liquids: Optional[List[Any]] = Field(description="Container current liquids", default=None)
+    liquid_history: Optional[List[Any]] = Field(description="Container liquid event history", default=None)
+    unknown_counter: Optional[int] = Field(description="Unnamed liquid counter", default=None, ge=0)
 
-    @field_validator("sites", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _normalize_sites(cls, sites: Optional[List[Dict[str, Any]]]):
-        """Backfill identity for legacy site entries without changing known keys."""
-        if sites is None:
-            return None
-        normalized = []
-        for ordinal, raw_site in enumerate(sites):
-            if not isinstance(raw_site, dict):
-                raise ValueError(f"sites[{ordinal}] must be an object")
-            site = copy.deepcopy(raw_site)
-            site.setdefault("index", ordinal)
-            site.setdefault("label", str(site["index"]))
-            if not site.get("uuid"):
-                site["uuid"] = str(uuid.uuid4())
-            else:
-                site["uuid"] = str(site["uuid"])
-            normalized.append(site)
-        return normalized
+    def _promote_root_fields(cls, value: Any):
+        if not isinstance(value, dict):
+            return value
+        content = copy.deepcopy(value)
+        data = content.get("data")
+        extra = content.get("extra")
+        if not isinstance(data, dict):
+            raise ValueError("根字段 data 必须是对象")
+        if not isinstance(extra, dict):
+            raise ValueError("根字段 extra 必须是对象")
+        extra_template_name = extra.pop(EXTRA_TEMPLATE_NAME, None)
+        migrate_bioyond_extra_to_data(data, extra)
+        for state_key in TRACKER_STATE_KEYS:
+            state_value = data.pop(state_key, None)
+            if content.get(state_key) is None and state_value is not None:
+                content[state_key] = state_value
+        content["data"] = data
+        content["extra"] = extra
+
+        config = content.get("config")
+        if not isinstance(config, dict):
+            config = {}
+        else:
+            config = copy.deepcopy(config)
+        content["config"] = config
+
+        config_template_name = config.pop("template_name", None)
+        config_model = config.get("model")
+        template_name = content.get("template_name")
+        for source_name, source_value in (
+            (f"extra.{EXTRA_TEMPLATE_NAME}", extra_template_name),
+            ("config.template_name", config_template_name),
+        ):
+            if template_name and source_value and str(template_name) != str(source_value):
+                raise ValueError(f"根字段 template_name 与 {source_name} 冲突")
+            if not template_name and source_value:
+                template_name = source_value
+        if not template_name:
+            # 原生 PLR 资源未注入模板名时，使用其 model/type 生成模板身份。
+            template_name = (
+                (config_model if isinstance(config_model, str) else None)
+                or config.get("type")
+                or content.get("type")
+                or ""
+            )
+        content["template_name"] = str(template_name)
+
+        config_sites = config.pop("sites", None)
+        if content.get("sites") is not None and config_sites is not None and content["sites"] != config_sites:
+            raise ValueError("根字段 sites 与 config.sites 冲突")
+        if content.get("sites") is None and config_sites is not None:
+            content["sites"] = config_sites
+
+        pose = content.get("pose")
+        if not isinstance(pose, dict):
+            pose = {}
+        else:
+            pose = copy.deepcopy(pose)
+        raw_position = content.get("position")
+        if isinstance(raw_position, dict) and "position" in raw_position:
+            # 兼容旧版把完整 pose 放在 position 的输入。
+            legacy_pose = copy.deepcopy(raw_position)
+            root_position = legacy_pose.get("position") or {}
+            for key, item in legacy_pose.items():
+                pose.setdefault(key, item)
+        elif isinstance(raw_position, dict):
+            root_position = raw_position
+        elif raw_position is None:
+            root_position = pose.get("position") or {}
+        else:
+            raise ValueError("根字段 position 必须是对象")
+
+        pose_position = pose.get("position")
+        if pose_position is not None and root_position:
+            try:
+                root_xyz = tuple(float(root_position.get(axis, 0.0)) for axis in ("x", "y", "z"))
+                pose_xyz = tuple(float(pose_position.get(axis, 0.0)) for axis in ("x", "y", "z"))
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise ValueError("position 与 pose.position 必须包含数值坐标") from exc
+            if root_xyz != pose_xyz:
+                raise ValueError("根字段 position 与 pose.position 冲突")
+        pose["position"] = copy.deepcopy(root_position)
+        content["position"] = root_position
+        content["pose"] = pose
+
+        owner_uuid = content.get("uuid")
+        if owner_uuid and content.get("sites") is not None:
+            normalized_sites = []
+            for ordinal, raw_site in enumerate(content["sites"]):
+                if isinstance(raw_site, ResourceSite):
+                    raw_site = raw_site.model_dump()
+                if not isinstance(raw_site, dict):
+                    raise ValueError(f"sites[{ordinal}] 必须是对象")
+                site = copy.deepcopy(raw_site)
+                site.setdefault("index", ordinal)
+                site.setdefault("label", str(site["index"]))
+                site.setdefault("uuid", str(uuid.uuid4()))
+                site.setdefault("material_uuid", str(owner_uuid))
+                site.setdefault("template_name", content["template_name"])
+                normalized_sites.append(site)
+            content["sites"] = normalized_sites
+        return content
+
+    @model_validator(mode="after")
+    def _validate_site_ownership(self) -> "ResourceDict":
+        if not self.sites:
+            return self
+        seen_uuids: set[str] = set()
+        seen_indexes: set[tuple[str, Union[int, str]]] = set()
+        seen_labels: set[str] = set()
+        seen_occupants: set[str] = set()
+        for site in self.sites:
+            if site.material_uuid != self.uuid:
+                raise ValueError(
+                    f"Site {site.uuid} 的 material_uuid={site.material_uuid} 与所属物料 {self.uuid} 不一致"
+                )
+            if site.template_name != self.template_name:
+                raise ValueError(
+                    f"Site {site.uuid} 的 template_name={site.template_name} "
+                    f"与所属物料模板 {self.template_name} 不一致"
+                )
+            if site.uuid in seen_uuids:
+                raise ValueError(f"物料 {self.uuid} 下存在重复 Site UUID: {site.uuid}")
+            index_key = (type(site.index).__name__, site.index)
+            if index_key in seen_indexes:
+                raise ValueError(f"物料 {self.uuid} 下存在重复 Site index: {site.index}")
+            label_key = site.label.casefold()
+            if label_key in seen_labels:
+                raise ValueError(f"物料 {self.uuid} 下存在重复 Site label: {site.label}")
+            if site.occupied_material_uuid:
+                if site.occupied_material_uuid in seen_occupants:
+                    raise ValueError(
+                        f"物料 {site.occupied_material_uuid} 同时占用了 {self.uuid} 下多个 Site"
+                    )
+                seen_occupants.add(site.occupied_material_uuid)
+            seen_uuids.add(site.uuid)
+            seen_indexes.add(index_key)
+            seen_labels.add(label_key)
+        return self
 
     @field_serializer("parent_uuid")
     def _serialize_parent(self, parent_uuid: Optional["ResourceDict"]):
@@ -266,73 +568,282 @@ class ResourceDict(BaseModel):
         return self.parent is None
 
 
-# ResourceDict 全部根级键（含别名 schema/class）。graphio 标准化白名单由此派生：
-# 新增根字段自动进入白名单，杜绝「加字段忘白名单、被搬进 config」一类漂移。
-# 守护测试：tests/resources/test_tracker_state_promotion.py::TestRootFieldContract
-RESOURCE_ROOT_FIELDS: tuple = tuple(
+# ResourceDict 全部规范根键（含 schema/class 别名）。GraphIO 使用该集合，
+# 避免新增根字段后又被旧白名单静默搬进 config。
+RESOURCE_ROOT_FIELDS: tuple[str, ...] = tuple(
     field.serialization_alias or field.alias or field_name
     for field_name, field in ResourceDict.model_fields.items()
 )
 
+# ROS Resource 消息暂时没有这些字段，消息转换层会无损暂存到 config，
+# 接收后再由 ResourceDict 唯一入口提升回来。
+PLR_CONFIG_ROOT_KEYS = ("barcode", "barcode_symbology", "template_name", "sites")
 
-def assemble_tracker_state(res: "ResourceDict") -> Dict[str, Any]:
-    """把根字段液体状态组装回完整 PLR serialize_state 形态（与漏斗提升方向对称）。
 
-    根字段为 None（非容器）时不注入对应键，避免向 Plate/TipSpot 等无液体
-    追踪的资源状态里塞入未知键。
-    """
-    data = dict(res.data)
+def assemble_tracker_state(resource: ResourceDict) -> Dict[str, Any]:
+    """将根级 VolumeTracker 字段组装回 PLR ``serialize_state`` 结构。"""
+
+    state = copy.deepcopy(resource.data)
     for state_key in TRACKER_STATE_KEYS:
-        root_val = getattr(res, state_key)
-        if root_val is not None:
-            data[state_key] = root_val
-    return data
+        root_value = getattr(resource, state_key)
+        if root_value is not None:
+            state[state_key] = copy.deepcopy(root_value)
+    return state
 
 
 def plr_class_accepts_serialized_sites(plr_cls: type) -> bool:
-    """Whether a PLR class constructor consumes the project ``sites[]`` list.
-
-    Upstream :class:`Carrier` also has a ``sites`` parameter, but it expects a
-    dict of already-created ResourceHolder objects and must be reconstructed
-    from children instead.  Project resources such as ItemizedCarrier and
-    PRCXI9300Deck serialize a list and accept that same list in ``__init__``.
-    """
+    """判断 PLR 类构造器是否直接消费项目的 ``sites[]`` 列表。"""
 
     from pylabrobot.resources.carrier import Carrier
 
     return not issubclass(plr_cls, Carrier) and "sites" in inspect.signature(plr_cls).parameters
 
 
+def sites_for_plr_deserialization(
+    plr_cls: type,
+    sites: List[Union[ResourceSite, Dict[str, Any]]],
+    material_name_by_uuid: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """按目标 PLR 类生成其原生 ``sites`` 反序列化结构。"""
+
+    normalized = [
+        site if isinstance(site, ResourceSite) else ResourceSite.model_validate(site)
+        for site in sites
+    ]
+    from unilabos.resources.itemized_carrier import ItemizedCarrier
+
+    if not issubclass(plr_cls, ItemizedCarrier):
+        return [site.model_dump() for site in normalized]
+
+    result: List[Dict[str, Any]] = []
+    for site in normalized:
+        occupied_by = None
+        if site.occupied_material_uuid is not None:
+            occupied_by = material_name_by_uuid.get(site.occupied_material_uuid)
+            if occupied_by is None:
+                raise ValueError(
+                    f"ItemizedCarrier Site {site.label} 的 occupied_material_uuid="
+                    f"{site.occupied_material_uuid} 无法解析为子物料名称"
+                )
+        result.append(
+            {
+                "label": site.label,
+                "visible": site.visible,
+                "occupied_by": occupied_by,
+                "position": {
+                    "x": site.position_x,
+                    "y": site.position_y,
+                    "z": site.position_z,
+                },
+                "size": {
+                    "width": site.width,
+                    "height": site.length,
+                    "depth": site.depth,
+                },
+                "content_type": list(site.content_type),
+            }
+        )
+    return result
+
+
+def _ensure_plr_uuid(resource: Optional["PLRResource"]) -> Optional[str]:
+    if resource is None:
+        return None
+    resource_uuid = getattr(resource, "unilabos_uuid", "")
+    if not resource_uuid:
+        resource_uuid = str(uuid.uuid4())
+        resource.unilabos_uuid = resource_uuid
+    return str(resource_uuid)
+
+
+def get_plr_template_name(resource: "PLRResource", serialized: Optional[Dict[str, Any]] = None) -> str:
+    """读取 PLR 对象携带的模板名，并兼容旧序列化字段。"""
+
+    extra = getattr(resource, "unilabos_extra", {}) or {}
+    if not isinstance(extra, dict):
+        raise ValueError(f"{resource.name}.unilabos_extra 必须是对象")
+    extra_template_name = extra.get(EXTRA_TEMPLATE_NAME)
+    serialized = serialized or {}
+    serialized_template_name = serialized.get("template_name")
+    if (
+        extra_template_name
+        and serialized_template_name
+        and str(extra_template_name) != str(serialized_template_name)
+    ):
+        raise ValueError(
+            f"资源 {resource.name} 的 extra.{EXTRA_TEMPLATE_NAME} 与序列化 template_name 冲突"
+        )
+    return str(
+        extra_template_name
+        or serialized_template_name
+        or serialized.get("model")
+        or serialized.get("type")
+        or resource.__class__.__name__
+    )
+
+
+def set_plr_template_name(resource: "PLRResource", template_name: str) -> None:
+    """通过 ``unilabos_template_name`` 向 PLR 对象注入模板名。"""
+
+    normalized = str(template_name).strip()
+    if not normalized:
+        raise ValueError(f"资源 {resource.name} 的 template_name 不能为空")
+    extra = copy.deepcopy(getattr(resource, "unilabos_extra", {}) or {})
+    if not isinstance(extra, dict):
+        raise ValueError(f"{resource.name}.unilabos_extra 必须是对象")
+    existing = extra.get(EXTRA_TEMPLATE_NAME)
+    if existing and str(existing) != normalized:
+        raise ValueError(
+            f"资源 {resource.name} 的 extra.{EXTRA_TEMPLATE_NAME}={existing!r} "
+            f"与 template_name={normalized!r} 冲突"
+        )
+    extra[EXTRA_TEMPLATE_NAME] = normalized
+    resource.unilabos_extra = extra
+
+
+def _get_plr_site_sidecar(resource: "PLRResource") -> Dict[str, Dict[str, Any]]:
+    """读取注入到 ``unilabos_extra`` 的规范 Site 元数据。"""
+
+    extra = getattr(resource, "unilabos_extra", {}) or {}
+    if not isinstance(extra, dict):
+        raise ValueError(f"{resource.name}.unilabos_extra 必须是对象")
+    raw_sites = extra.get(EXTRA_SITES)
+    if raw_sites is None:
+        return {}
+    if isinstance(raw_sites, list):
+        raw_sites = {
+            str(site.get("label", ordinal)): site
+            for ordinal, site in enumerate(raw_sites)
+            if isinstance(site, dict)
+        }
+    if not isinstance(raw_sites, dict):
+        raise ValueError(f"{resource.name}.unilabos_extra[{EXTRA_SITES!r}] 必须是按 label 索引的对象")
+
+    result: Dict[str, Dict[str, Any]] = {}
+    for label, site in raw_sites.items():
+        if not isinstance(site, dict):
+            raise ValueError(f"{resource.name}.unilabos_extra[{EXTRA_SITES!r}][{label!r}] 必须是对象")
+        result[str(label)] = copy.deepcopy(site)
+    return result
+
+
+def _inject_plr_site_sidecar(resource: "PLRResource", site_defs: List[ResourceSite]) -> None:
+    """把规范 Site 元数据注入 PLR 对象，不修改其原生 Site 数据结构。"""
+
+    extra = copy.deepcopy(getattr(resource, "unilabos_extra", {}) or {})
+    if not isinstance(extra, dict):
+        raise ValueError(f"{resource.name}.unilabos_extra 必须是对象")
+    extra[EXTRA_SITES] = {site.label: site.model_dump() for site in site_defs}
+    resource.unilabos_extra = extra
+
+
+def _merge_native_site_with_sidecar(
+    resource: "PLRResource",
+    raw_site: Dict[str, Any],
+    ordinal: int,
+    owner_uuid: str,
+    template_name: str,
+    occupants_by_name: Dict[str, str],
+    sidecar: Optional[Dict[str, Any]],
+) -> ResourceSite:
+    """将 ItemizedCarrier 原生 Site 与注入元数据合成规范模型。"""
+
+    label = str(raw_site.get("label", ordinal))
+    injected = ResourceSite.model_validate(sidecar) if sidecar is not None else None
+    if injected is not None:
+        if injected.label != label:
+            raise ValueError(f"载架 {resource.name} 的 Site sidecar label={injected.label!r} 与原生 label={label!r} 冲突")
+        if injected.material_uuid != owner_uuid:
+            raise ValueError(
+                f"载架 {resource.name} 的 Site {label} material_uuid={injected.material_uuid} "
+                f"与 owner uuid={owner_uuid} 冲突"
+            )
+        if injected.template_name != template_name:
+            raise ValueError(
+                f"载架 {resource.name} 的 Site {label} template_name={injected.template_name!r} "
+                f"与 owner template_name={template_name!r} 冲突"
+            )
+
+    native_payload = copy.deepcopy(raw_site)
+    native_payload.setdefault("uuid", injected.uuid if injected is not None else str(uuid.uuid4()))
+    native_payload.setdefault("material_uuid", owner_uuid)
+    native_payload.setdefault("template_name", template_name)
+    native_payload.setdefault("index", injected.index if injected is not None else ordinal)
+    native_payload.setdefault("label", label)
+    native = ResourceSite.model_validate(
+        native_payload,
+        context={"material_uuid_by_name": occupants_by_name},
+    )
+    if native.material_uuid != owner_uuid:
+        raise ValueError(f"载架 {resource.name} 的 Site {label} material_uuid 与 owner uuid 冲突")
+    if native.template_name != template_name:
+        raise ValueError(f"载架 {resource.name} 的 Site {label} template_name 与 owner template_name 冲突")
+    if injected is None:
+        return native
+    if native.uuid != injected.uuid:
+        raise ValueError(f"载架 {resource.name} 的 Site {label} uuid 与 sidecar 冲突")
+
+    # 原生结构负责运行时几何、可见性和占用关系；sidecar 负责协议身份及扩展元数据。
+    merged = injected.model_dump()
+    for field_name in (
+        "visible",
+        "occupied_material_uuid",
+        "position_x",
+        "position_y",
+        "position_z",
+        "width",
+        "length",
+        "depth",
+    ):
+        merged[field_name] = getattr(native, field_name)
+    return ResourceSite.model_validate(merged)
+
+
 def extract_plr_sites(
     resource: "PLRResource", serialized: Optional[Dict[str, Any]] = None
-) -> Optional[List[Dict[str, Any]]]:
-    """Extract a normalized ``sites[]`` snapshot from a PLR resource.
+) -> Optional[List[ResourceSite]]:
+    """从标准 Carrier 或项目 ItemizedCarrier 抽取规范 Site 快照。"""
 
-    Project ``ItemizedCarrier`` subclasses already serialize site metadata as
-    a list.  Upstream PLR ``Carrier`` keeps ``ResourceHolder`` objects in a
-    dict and intentionally omits the mapping from ``Resource.serialize()``.
-    This helper covers both shapes without treating unrelated driver
-    attributes named ``sites`` as material sites.
-    """
-
+    owner_uuid = _ensure_plr_uuid(resource)
+    template_name = get_plr_template_name(resource, serialized)
     serialized_sites = (serialized or {}).get("sites")
+
     if isinstance(serialized_sites, list):
-        # ItemizedCarrier owns stable UUIDs per label; keep arbitrary future
-        # site keys while filling the mandatory identity fields defensively.
-        result = copy.deepcopy(serialized_sites)
-        site_uuid_map = getattr(resource, "site_uuids", None)
-        if not isinstance(site_uuid_map, dict):
-            site_uuid_map = {}
-            resource.site_uuids = site_uuid_map
-        for ordinal, site in enumerate(result):
-            label = str(site.get("label", ordinal))
-            site["label"] = label
-            site.setdefault("index", ordinal)
-            site_uuid = site.get("uuid") or site_uuid_map.get(label)
-            if not site_uuid:
-                site_uuid = str(uuid.uuid4())
-                site_uuid_map[label] = site_uuid
-            site["uuid"] = str(site_uuid)
+        sidecar_by_label = _get_plr_site_sidecar(resource)
+        occupants_by_name: Dict[str, str] = {}
+        for occupant in getattr(resource, "sites", []) or []:
+            if isinstance(occupant, (str, dict)) or not hasattr(occupant, "name"):
+                continue
+            occupant_uuid = _ensure_plr_uuid(occupant)
+            if occupant_uuid:
+                occupants_by_name[str(occupant.name)] = occupant_uuid
+
+        result: List[ResourceSite] = []
+        seen_labels: set[str] = set()
+        for ordinal, raw_site in enumerate(serialized_sites):
+            if not isinstance(raw_site, dict):
+                raise ValueError(f"{resource.name}.sites[{ordinal}] 必须是对象")
+            label = str(raw_site.get("label", ordinal))
+            if label in seen_labels:
+                raise ValueError(f"载架 {resource.name} 包含重复 Site label={label!r}")
+            seen_labels.add(label)
+            result.append(
+                _merge_native_site_with_sidecar(
+                    resource,
+                    raw_site,
+                    ordinal,
+                    owner_uuid,
+                    template_name,
+                    occupants_by_name,
+                    sidecar_by_label.get(label),
+                )
+            )
+        missing_labels = set(sidecar_by_label) - seen_labels
+        if missing_labels:
+            raise ValueError(
+                f"载架 {resource.name} 的原生 sites 缺少 sidecar 中的 Site: {sorted(missing_labels)}"
+            )
+        _inject_plr_site_sidecar(resource, result)
         return result
 
     plr_sites = getattr(resource, "sites", None)
@@ -342,105 +853,222 @@ def extract_plr_sites(
 
     if not isinstance(resource, Carrier):
         return None
-
-    # Only upstream-style Carrier mappings (site objects/ResourceHolders) are
-    # promoted.  A number of drivers also expose a dict called ``sites`` with
-    # command/config values; those must remain outside the material contract.
     site_items = list(plr_sites.items())
     if any(site is None or not hasattr(site, "get_size_x") or not hasattr(site, "location") for _, site in site_items):
         return None
 
-    result: List[Dict[str, Any]] = []
-    for ordinal, (site_index, site) in enumerate(site_items):
-        site_uuid = getattr(site, "unilabos_uuid", "")
+    result = []
+    for ordinal, (site_index, site_holder) in enumerate(site_items):
+        site_uuid = getattr(site_holder, "unilabos_site_uuid", "")
         if not site_uuid:
-            site_uuid = str(uuid.uuid4())
-            site.unilabos_uuid = site_uuid
-
-        location = getattr(site, "location", None)
-        held_resource = getattr(site, "resource", None)
-        result.append(
-            {
-                "uuid": str(site_uuid),
-                "index": site_index if isinstance(site_index, (int, str)) else ordinal,
-                "label": str(getattr(site, "name", site_index)),
-                "visible": bool(getattr(site, "visible", True)),
-                "occupied_by": getattr(held_resource, "name", None),
-                "position": {
-                    "x": getattr(location, "x", 0.0) if location is not None else 0.0,
-                    "y": getattr(location, "y", 0.0) if location is not None else 0.0,
-                    "z": getattr(location, "z", 0.0) if location is not None else 0.0,
-                },
-                "size": {
-                    "width": site.get_size_x(),
-                    "height": site.get_size_y(),
-                    "depth": site.get_size_z(),
-                },
-                "content_type": list(getattr(site, "content_type", []) or []),
-            }
-        )
+            site_uuid = getattr(site_holder, "unilabos_uuid", "") or str(uuid.uuid4())
+            site_holder.unilabos_site_uuid = site_uuid
+        location = getattr(site_holder, "location", None)
+        held_resource = getattr(site_holder, "resource", None)
+        rotation = getattr(site_holder, "rotation", None)
+        metadata = copy.deepcopy(getattr(site_holder, "unilabos_site_metadata", {}) or {})
+        payload = {
+            **metadata,
+            "schema_version": 1,
+            "uuid": str(site_uuid),
+            "template_name": template_name,
+            "material_uuid": owner_uuid,
+            "index": site_index if isinstance(site_index, (int, str)) else ordinal,
+            "label": str(getattr(site_holder, "name", site_index)),
+            "visible": bool(getattr(site_holder, "visible", metadata.get("visible", True))),
+            "occupied_material_uuid": _ensure_plr_uuid(held_resource),
+            "position_x": getattr(location, "x", 0.0) if location is not None else 0.0,
+            "position_y": getattr(location, "y", 0.0) if location is not None else 0.0,
+            "position_z": getattr(location, "z", 0.0) if location is not None else 0.0,
+            "width": site_holder.get_size_x(),
+            "length": site_holder.get_size_y(),
+            "depth": site_holder.get_size_z(),
+            "rotation_x": getattr(rotation, "x", 0.0) if rotation is not None else 0.0,
+            "rotation_y": getattr(rotation, "y", 0.0) if rotation is not None else 0.0,
+            "rotation_z": getattr(rotation, "z", 0.0) if rotation is not None else 0.0,
+            "content_type": list(
+                getattr(site_holder, "content_type", None)
+                or metadata.get("content_type", [])
+                or []
+            ),
+        }
+        result.append(ResourceSite.model_validate(payload))
     return result
 
 
-def apply_plr_site_metadata(resource: "PLRResource", sites_by_name: Dict[str, List[Dict[str, Any]]]) -> None:
-    """Restore root ``sites[]`` metadata onto a deserialized PLR tree.
+def apply_plr_site_metadata(
+    resource: "PLRResource", sites_by_name: Dict[str, List[Union[ResourceSite, Dict[str, Any]]]]
+) -> None:
+    """把根级 Site 元数据恢复到反序列化后的 PLR 树，保证再次序列化不丢字段。"""
 
-    Standard PLR carriers reconstruct their holder children from ``children``
-    and therefore need a post-pass to restore non-contiguous site indexes and
-    site UUIDs.  ItemizedCarrier consumes the list in its constructor, but the
-    same pass refreshes its UUID/metadata maps so a later serialize remains
-    lossless.
-    """
-
-    site_defs = sites_by_name.get(resource.name)
+    raw_site_defs = sites_by_name.get(resource.name)
+    site_defs = [
+        site if isinstance(site, ResourceSite) else ResourceSite.model_validate(site)
+        for site in (raw_site_defs or [])
+    ]
     plr_sites = getattr(resource, "sites", None)
-    if site_defs is not None and isinstance(plr_sites, dict):
+    if raw_site_defs is not None and isinstance(plr_sites, dict):
         remaining = dict(plr_sites)
         by_name = {str(getattr(site, "name", key)): (key, site) for key, site in remaining.items()}
         restored: Dict[Union[int, str], Any] = {}
-        used_keys = set()
-
+        used_keys: set[Union[int, str]] = set()
         for ordinal, site_def in enumerate(site_defs):
-            label = str(site_def.get("label", ordinal))
             current_key = None
-            site = None
-            if label in by_name:
-                current_key, site = by_name[label]
-            elif site_def.get("index") in remaining:
-                current_key = site_def.get("index")
-                site = remaining[current_key]
+            site_holder = None
+            if site_def.label in by_name:
+                current_key, site_holder = by_name[site_def.label]
+            elif site_def.index in remaining:
+                current_key = site_def.index
+                site_holder = remaining[current_key]
             elif ordinal < len(remaining):
-                current_key, site = list(remaining.items())[ordinal]
-            if site is None:
-                continue
-
-            site_uuid = site_def.get("uuid")
-            if site_uuid:
-                site.unilabos_uuid = str(site_uuid)
-            restored_index = site_def.get("index", current_key if current_key is not None else ordinal)
-            restored[restored_index] = site
+                current_key, site_holder = list(remaining.items())[ordinal]
+            if site_holder is None:
+                raise ValueError(f"PLR 载架 {resource.name} 缺少 Site {site_def.label}")
+            site_holder.unilabos_site_uuid = site_def.uuid
+            site_holder.unilabos_site_metadata = site_def.model_dump()
+            site_holder.visible = site_def.visible
+            site_holder.content_type = list(site_def.content_type)
+            restored[site_def.index] = site_holder
             if current_key is not None:
                 used_keys.add(current_key)
-
-        for current_key, site in remaining.items():
+        for current_key, site_holder in remaining.items():
             if current_key not in used_keys:
-                restored[current_key] = site
+                restored[current_key] = site_holder
         resource.sites = restored
+    elif raw_site_defs is not None and isinstance(plr_sites, list):
+        if hasattr(resource, "_sites") and all(isinstance(site, dict) for site in plr_sites):
+            # PRCXI9300Deck 等以 list[dict] 直接保存 Site 定义。
+            resource._sites = [site.model_dump() for site in site_defs]
+            if hasattr(resource, "_ordering"):
+                resource._ordering = dict.fromkeys(site.label for site in site_defs)
+            if hasattr(resource, "_site_expected_occupants"):
+                resource._site_expected_occupants = {
+                    index: site.occupied_material_uuid for index, site in enumerate(site_defs)
+                }
+        else:
+            # ItemizedCarrier 保存 occupant list，完整 Site 元数据只注入 unilabos_extra。
+            from pylabrobot.resources import ResourceHolder
 
-    elif site_defs is not None and isinstance(plr_sites, list):
-        # ItemizedCarrier stores sites as a list of occupants and keeps slot
-        # identity separately from occupant resource UUIDs.
-        resource.site_uuids = {
-            str(site.get("label", ordinal)): str(site["uuid"])
-            for ordinal, site in enumerate(site_defs)
-            if site.get("uuid")
-        }
-        resource._site_metadata = {
-            str(site.get("label", ordinal)): copy.deepcopy(site) for ordinal, site in enumerate(site_defs)
-        }
+            native_labels = [str(label) for label in getattr(resource, "child_locations", {})]
+            canonical_labels = [site.label for site in site_defs]
+            if native_labels != canonical_labels:
+                raise ValueError(
+                    f"ItemizedCarrier {resource.name} 的原生 Site 与根字段 sites 不一致: "
+                    f"native={native_labels}, canonical={canonical_labels}"
+                )
+            for ordinal, site_def in enumerate(site_defs):
+                occupant = plr_sites[ordinal]
+                actual_occupant_uuid = None
+                if occupant is not None and not isinstance(occupant, (str, dict, ResourceHolder)):
+                    actual_occupant_uuid = _ensure_plr_uuid(occupant)
+                if actual_occupant_uuid != site_def.occupied_material_uuid:
+                    raise ValueError(
+                        f"ItemizedCarrier {resource.name} 的 Site {site_def.label} 占用关系冲突: "
+                        f"native={actual_occupant_uuid}, canonical={site_def.occupied_material_uuid}"
+                    )
+
+    if raw_site_defs is not None:
+        _inject_plr_site_sidecar(resource, site_defs)
 
     for child in resource.children:
         apply_plr_site_metadata(child, sites_by_name)
+
+
+def merge_resource_sites(
+    current_sites: Optional[List[Dict[str, Any]]],
+    incoming_sites: Optional[List[Dict[str, Any]]],
+) -> Optional[List[Dict[str, Any]]]:
+    """按 Site UUID 合并完整快照；缺失 Site 不代表删除。
+
+    UUID 相同的 Site 会刷新规范字段，``meta_data`` 做递归合并；UUID 不同但
+    label/index 相同视为身份冲突，防止较旧或不完整快照覆盖现有 Site。
+    """
+
+    if incoming_sites is None:
+        return copy.deepcopy(current_sites)
+    if current_sites is None:
+        return copy.deepcopy(incoming_sites)
+
+    def as_payload(site: Union[ResourceSite, Dict[str, Any]]) -> Dict[str, Any]:
+        return site.model_dump() if isinstance(site, ResourceSite) else copy.deepcopy(site)
+
+    def merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+        result = copy.deepcopy(base)
+        for key, value in override.items():
+            if isinstance(result.get(key), dict) and isinstance(value, dict):
+                result[key] = merge_dict(result[key], value)
+            else:
+                result[key] = copy.deepcopy(value)
+        return result
+
+    result = [as_payload(site) for site in current_sites]
+    uuid_to_index = {str(site.get("uuid")): index for index, site in enumerate(result) if site.get("uuid")}
+    label_to_site = {str(site.get("label", "")).casefold(): site for site in result if site.get("label")}
+    index_to_site = {
+        (type(site.get("index")).__name__, site.get("index")): site
+        for site in result
+        if site.get("index") is not None
+    }
+
+    for raw_incoming in incoming_sites:
+        incoming = as_payload(raw_incoming)
+        incoming_uuid = str(incoming.get("uuid") or "")
+        existing_index = uuid_to_index.get(incoming_uuid)
+        if existing_index is None:
+            same_label = label_to_site.get(str(incoming.get("label", "")).casefold())
+            same_index = index_to_site.get((type(incoming.get("index")).__name__, incoming.get("index")))
+            collision = same_label or same_index
+            if collision is not None:
+                if not collision.get("uuid"):
+                    existing_index = result.index(collision)
+                    collision["uuid"] = incoming_uuid
+                    uuid_to_index[incoming_uuid] = existing_index
+                else:
+                    raise ValueError(
+                        f"Site 身份冲突: label/index 已存在但 UUID 从 {collision.get('uuid')} 变为 {incoming_uuid}"
+                    )
+            if existing_index is None:
+                result.append(incoming)
+                uuid_to_index[incoming_uuid] = len(result) - 1
+                continue
+
+        existing = result[existing_index]
+        if "schema_version" not in existing:
+            existing.setdefault("uuid", incoming_uuid)
+            existing.setdefault("material_uuid", incoming.get("material_uuid"))
+            existing.setdefault("template_name", incoming.get("template_name"))
+            occupied_lookup: Dict[str, str] = {}
+            if existing.get("occupied_by") and incoming.get("occupied_material_uuid"):
+                occupied_lookup[str(existing["occupied_by"])] = str(incoming["occupied_material_uuid"])
+            existing = ResourceSite.model_validate(
+                existing,
+                context={"material_uuid_by_name": occupied_lookup},
+            ).model_dump()
+            result[existing_index] = existing
+        for immutable_key in ("uuid", "material_uuid", "template_name"):
+            if not existing.get(immutable_key):
+                existing[immutable_key] = incoming.get(immutable_key)
+            elif existing.get(immutable_key) != incoming.get(immutable_key):
+                raise ValueError(
+                    f"Site {incoming_uuid} 的不可变字段 {immutable_key} 冲突: "
+                    f"{existing.get(immutable_key)!r} != {incoming.get(immutable_key)!r}"
+                )
+        existing_metadata = existing.get("meta_data") or {}
+        incoming_metadata = incoming.get("meta_data") or {}
+        merged = {**existing, **incoming}
+        merged["meta_data"] = merge_dict(existing_metadata, incoming_metadata)
+        result[existing_index] = merged
+
+    seen_occupants: Dict[str, str] = {}
+    for site in result:
+        occupant_uuid = site.get("occupied_material_uuid")
+        if not occupant_uuid:
+            continue
+        previous = seen_occupants.get(str(occupant_uuid))
+        if previous is not None:
+            raise ValueError(f"物料 {occupant_uuid} 同时占用 Site {previous} 和 {site.get('uuid')}")
+        seen_occupants[str(occupant_uuid)] = str(site.get("uuid"))
+    return result
 
 
 class GraphData(BaseModel):
@@ -459,7 +1087,11 @@ class ResourceDictInstance(object):
         self.typ = "dict"
 
     @classmethod
-    def get_resource_instance_from_dict(cls, content: ResourceDictType) -> "ResourceDictInstance":
+    def get_resource_instance_from_dict(
+        cls,
+        content: ResourceDictType,
+        material_uuid_by_name: Optional[Dict[str, str]] = None,
+    ) -> "ResourceDictInstance":
         """从字典创建资源实例"""
         if "id" not in content:
             content["id"] = content["name"]
@@ -534,13 +1166,16 @@ class ResourceDictInstance(object):
                 )
             content["pose"] = pose
         try:
-            res_dict = ResourceDict.model_validate(content)
+            res_dict = ResourceDict.model_validate(
+                content,
+                context={"material_uuid_by_name": material_uuid_by_name or {}},
+            )
             return ResourceDictInstance(res_dict)
         except ValidationError as err:
             raise err
 
     def get_plr_nested_dict(self) -> Dict[str, Any]:
-        """获取资源实例的嵌套字典表示（提升字段对齐 PLR serialize 形式）"""
+        """获取资源实例的嵌套字典表示（根字段回装为 PLR 形式）。"""
         res_dict = self.res_content.model_dump(by_alias=True)
         res_dict["children"] = {child.res_content.id: child.get_plr_nested_dict() for child in self.children}
         res_dict["parent"] = self.res_content.parent_instance_name
@@ -551,12 +1186,6 @@ class ResourceDictInstance(object):
         res_dict["barcode"] = (
             {"data": barcode, "symbology": symbology or "", "position_on_resource": "front"} if barcode else None
         )
-        # sites 已经是 PLR/前端共用的 sites[] 形态；非载架不向嵌套 PLR
-        # 字典注入 sites=None，载架则保留根级列表（不塞回 config）。
-        sites = res_dict.pop("sites", None)
-        if sites is not None:
-            res_dict["sites"] = sites
-        # 液体状态根字段组装回 data（PLR serialize_state 完整形态），根键不保留在嵌套 dict 中
         res_dict["data"] = assemble_tracker_state(self.res_content)
         for state_key in TRACKER_STATE_KEYS:
             res_dict.pop(state_key, None)
@@ -621,7 +1250,10 @@ class ResourceTreeInstance(object):
         Raises:
             ValueError: 当发现不一致时
         """
-        known_uuids: set = set()
+        known_uuids: set[str] = set()
+        uuid_to_resource: Dict[str, ResourceDict] = {}
+        site_uuid_to_owner: Dict[str, str] = {}
+        occupant_to_site: Dict[str, str] = {}
 
         def validate_node(node: ResourceDictInstance):
             # 检查uuid唯一性
@@ -629,8 +1261,24 @@ class ResourceTreeInstance(object):
                 raise ValueError(f"发现重复的uuid: {node.res_content.uuid}")
             if node.res_content.uuid:
                 known_uuids.add(node.res_content.uuid)
+                uuid_to_resource[node.res_content.uuid] = node.res_content
             else:
                 logger.warning(f"警告: 资源 {node.res_content.id} 没有uuid")
+
+            for site in node.res_content.sites or []:
+                existing_owner = site_uuid_to_owner.get(site.uuid)
+                if existing_owner is not None:
+                    raise ValueError(
+                        f"Site UUID {site.uuid} 同时属于物料 {existing_owner} 和 {node.res_content.uuid}"
+                    )
+                site_uuid_to_owner[site.uuid] = node.res_content.uuid
+                if site.occupied_material_uuid:
+                    existing_site = occupant_to_site.get(site.occupied_material_uuid)
+                    if existing_site is not None:
+                        raise ValueError(
+                            f"物料 {site.occupied_material_uuid} 同时占用 Site {existing_site} 和 {site.uuid}"
+                        )
+                    occupant_to_site[site.occupied_material_uuid] = site.uuid
 
             # 验证并递归处理子节点
             for child in node.children:
@@ -642,6 +1290,31 @@ class ResourceTreeInstance(object):
                 validate_node(child)
 
         validate_node(self.root_node)
+
+        # 占用关系反向检查：occupied_material_uuid 必须指向所属物料子树中的真实物料。
+        # 允许标准 PLR Carrier 的 ResourceHolder 中间层，因此校验“后代”而非仅直接 parent。
+        for owner_node in self.get_all_nodes():
+            owner = owner_node.res_content
+            for site in owner.sites or []:
+                occupant_uuid = site.occupied_material_uuid
+                if not occupant_uuid:
+                    continue
+                occupant = uuid_to_resource.get(occupant_uuid)
+                if occupant is None:
+                    raise ValueError(
+                        f"Site {site.uuid} 引用的 occupied_material_uuid={occupant_uuid} 不在物料树中"
+                    )
+                current = occupant
+                ancestor_uuids: set[str] = set()
+                while current.parent is not None and current.uuid not in ancestor_uuids:
+                    ancestor_uuids.add(current.uuid)
+                    if current.parent.uuid == owner.uuid:
+                        break
+                    current = current.parent
+                else:
+                    raise ValueError(
+                        f"Site {site.uuid} 的占用物料 {occupant_uuid} 不属于 owner {owner.uuid} 的子树"
+                    )
 
     def get_all_nodes(self) -> List[ResourceDictInstance]:
         """
@@ -762,7 +1435,13 @@ class ResourceTreeSet(object):
                     logger.warning(f"{res}没有uuid，请设置后再传入，默认填充{uid}！\n{traceback.format_exc()}")
 
             # 获取unilabos_extra，默认为空字典
-            extra = getattr(res, "unilabos_extra", {})
+            extra = copy.deepcopy(getattr(res, "unilabos_extra", {}) or {})
+            if not isinstance(extra, dict):
+                raise ValueError(f"{res.name}.unilabos_extra 必须是对象")
+            # Site sidecar 只属于 PLR 运行时；ResourceDict 以根字段 sites 为唯一真相。
+            extra.pop(EXTRA_SITES, None)
+            # 模板名提升后不再保留在 Resource.extra，避免双真相。
+            extra.pop(EXTRA_TEMPLATE_NAME, None)
 
             uuid_list.append((uid, parent_uuid, extra))
             for child in res.children:
@@ -801,7 +1480,8 @@ class ResourceTreeSet(object):
                 "parent": parent_resource,  # 直接传入 ResourceDict 对象
                 "parent_uuid": parent_uuid,  # 使用 parent_uuid 而不是 parent 对象
                 "type": replace_plr_type(d.get("category", "")),
-                "class": extra.get(EXTRA_CLASS, ""),
+                "class": d.get("class", ""),
+                "template_name": get_plr_template_name(plr_resource, d),
                 "position": pos,
                 "pose": pos,
                 "config": {
@@ -810,6 +1490,8 @@ class ResourceTreeSet(object):
                     if k
                     not in ([
                         "name",
+                        "template_name",
+                        "sites",
                         "children",
                         "parent_name",
                         "location",
@@ -821,6 +1503,8 @@ class ResourceTreeSet(object):
                         "bottom_type",
                     ] if not old_size else [
                         "name",
+                        "template_name",
+                        "sites",
                         "children",
                         "parent_name",
                         "location",
@@ -831,8 +1515,6 @@ class ResourceTreeSet(object):
                 },
                 "data": states[d["name"]],
                 "extra": extra,
-                # 标准 Carrier 的 sites 不在 serialize() 中，ItemizedCarrier
-                # 则在 serialize() 中；统一从真实 PLR 对象抽取为根字段。
                 "sites": extract_plr_sites(plr_resource, d),
             }
 
@@ -855,7 +1537,7 @@ class ResourceTreeSet(object):
             build_uuid_mapping(resource, uuid_list, getattr(resource.parent, "unilabos_uuid", None))
 
             serialized_data = resource.serialize()
-            all_states = resource.serialize_all_state()
+            all_states = serialize_all_state_with_unilabos(resource)
 
             # 根节点没有父节点，传入 None
             root_instance = resource_plr_inner(resource, serialized_data, None, all_states, uuid_list)
@@ -886,21 +1568,30 @@ class ResourceTreeSet(object):
         def collect_node_data(
             node: ResourceDictInstance,
             name_to_uuid: dict,
+            material_name_by_uuid: dict,
             all_states: dict,
             name_to_extra: dict,
             name_to_sites: dict,
         ):
-            """一次遍历收集 UUID、state、extra 与 sites 元数据。"""
+            """一次遍历收集 UUID、state、extra、Site 与模板名称。"""
             name_to_uuid[node.res_content.name] = node.res_content.uuid
-            # 液体状态从根字段组装回完整 serialize_state 形态，load_all_state 才能恢复 tracker
+            material_name_by_uuid[node.res_content.uuid] = node.res_content.name
             all_states[node.res_content.name] = assemble_tracker_state(node.res_content)
-            name_to_extra[node.res_content.name] = node.res_content.extra
-            name_to_extra[node.res_content.name][FRONTEND_POSE_EXTRA] = node.res_content.pose.extra
-            name_to_extra[node.res_content.name][EXTRA_CLASS] = node.res_content.klass
+            plr_extra = copy.deepcopy(node.res_content.extra)
+            plr_extra[FRONTEND_POSE_EXTRA] = node.res_content.pose.extra
+            plr_extra[EXTRA_TEMPLATE_NAME] = node.res_content.template_name
+            name_to_extra[node.res_content.name] = plr_extra
             if node.res_content.sites is not None:
-                name_to_sites[node.res_content.name] = copy.deepcopy(node.res_content.sites)
+                name_to_sites[node.res_content.name] = [site.model_dump() for site in node.res_content.sites]
             for child in node.children:
-                collect_node_data(child, name_to_uuid, all_states, name_to_extra, name_to_sites)
+                collect_node_data(
+                    child,
+                    name_to_uuid,
+                    material_name_by_uuid,
+                    all_states,
+                    name_to_extra,
+                    name_to_sites,
+                )
 
         def node_to_plr_dict(node: ResourceDictInstance, has_model: bool):
             """转换节点为 PLR 字典格式"""
@@ -913,8 +1604,8 @@ class ResourceTreeSet(object):
             # （PLR Barcode dict {data, symbology, position_on_resource}），与
             # get_resource_instance_from_dict 从 config 读取的逻辑对称；position 未保留，默认兜底。
             config = dict(res.config)
-            # 漏斗已把老形态 sites 移出 config；防御性清理避免双真相。
             config.pop("sites", None)
+            config.pop("template_name", None)
             if res.barcode:
                 config["barcode"] = {
                     "data": res.barcode,
@@ -942,12 +1633,13 @@ class ResourceTreeSet(object):
             if has_model:
                 d["model"] = res.config.get("model", None)
             if res.sites is not None:
-                # 只有项目 ItemizedCarrier 的构造器消费 sites[]。标准 PLR
-                # Carrier 仍从 ResourceHolder children 重建，随后用 metadata
-                # post-pass 恢复 UUID/原始 index，不能把 list 直接传给它。
                 site_cls = find_subclass(d["type"], PLRResource)
                 if site_cls is not None and plr_class_accepts_serialized_sites(site_cls):
-                    d["sites"] = copy.deepcopy(res.sites)
+                    d["sites"] = sites_for_plr_deserialization(
+                        site_cls,
+                        res.sites,
+                        material_name_by_uuid,
+                    )
             return d
 
         plr_resources = []
@@ -955,10 +1647,18 @@ class ResourceTreeSet(object):
 
         for tree in self.trees:
             name_to_uuid: Dict[str, str] = {}
+            material_name_by_uuid: Dict[str, str] = {}
             all_states: Dict[str, Any] = {}
             name_to_extra: Dict[str, dict] = {}
             name_to_sites: Dict[str, List[Dict[str, Any]]] = {}
-            collect_node_data(tree.root_node, name_to_uuid, all_states, name_to_extra, name_to_sites)
+            collect_node_data(
+                tree.root_node,
+                name_to_uuid,
+                material_name_by_uuid,
+                all_states,
+                name_to_extra,
+                name_to_sites,
+            )
             has_model = tree.root_node.res_content.type != "deck"
             plr_dict = node_to_plr_dict(tree.root_node, has_model)
             try:
@@ -979,7 +1679,7 @@ class ResourceTreeSet(object):
 
                 location = cast(Coordinate, deserialize(plr_dict["location"]))
                 plr_resource.location = location
-                plr_resource.load_all_state(all_states)
+                load_all_state_with_unilabos(plr_resource, all_states)
                 # 使用 DeviceNodeResourceTracker 设置 UUID 和 Extra
                 tracker.loop_set_uuid(plr_resource, name_to_uuid)
                 tracker.loop_set_extra(plr_resource, name_to_extra)
@@ -1009,10 +1709,26 @@ class ResourceTreeSet(object):
         Raises:
             ValueError: 当建立关系时发现不一致
         """
-        # 第一步：将字典列表转换为 ResourceDictInstance 列表
-        instances = [ResourceDictInstance.get_resource_instance_from_dict(node_dict) for node_dict in raw_list]
+        # 第一步：预分配 UUID，并仅为唯一 name/id 建立旧 occupied_by 迁移映射。
+        selector_to_uuids: Dict[str, set[str]] = {}
+        for node_dict in raw_list:
+            node_dict.setdefault("uuid", str(uuid.uuid4()))
+            for selector in (node_dict.get("name"), node_dict.get("id")):
+                if selector:
+                    selector_to_uuids.setdefault(str(selector), set()).add(str(node_dict["uuid"]))
+        material_uuid_by_name = {
+            selector: next(iter(uuids))
+            for selector, uuids in selector_to_uuids.items()
+            if len(uuids) == 1
+        }
 
-        # 第二步：建立映射关系
+        # 第二步：将字典列表转换为 ResourceDictInstance 列表。
+        instances = [
+            ResourceDictInstance.get_resource_instance_from_dict(node_dict, material_uuid_by_name)
+            for node_dict in raw_list
+        ]
+
+        # 第三步：建立映射关系
         uuid_to_instance: Dict[str, ResourceDictInstance] = {}
         id_to_instance: Dict[str, ResourceDictInstance] = {}
 
@@ -1024,7 +1740,7 @@ class ResourceTreeSet(object):
             if instance.res_content.id:
                 id_to_instance[instance.res_content.id] = instance
 
-        # 第三步：建立 parent-children 关系
+        # 第四步：建立 parent-children 关系
         for raw_node, instance in zip(raw_list, instances):
             # 优先使用 parent_uuid 进行匹配，如果不存在则使用 parent (id)
             parent_uuid = raw_node.get("parent_uuid")
@@ -1045,7 +1761,7 @@ class ResourceTreeSet(object):
                 if instance not in parent_instance.children:
                     parent_instance.children.append(instance)
 
-        # 第四步：使用 from_nested_list 创建 ResourceTreeSet
+        # 第五步：使用 from_nested_list 创建 ResourceTreeSet
         return cls.from_nested_instance_list(instances)
 
     @classmethod

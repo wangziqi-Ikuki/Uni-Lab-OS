@@ -159,17 +159,17 @@ _msg_converter: Dict[Type, Any] = {
             if x.get("position", None) is not None
             else Pose()
         ),
-        config=json.dumps(obtain_config_with_barcode(x)),
+        config=json.dumps(obtain_config_with_root_fields(x)),
         data=json.dumps(obtain_data_with_uuid(x)),
     ),
 }
 
-def obtain_config_with_barcode(x: dict):
-    """把 Resource msg 不支持的根字段临时归位到 config。
+def obtain_config_with_root_fields(x: dict):
+    """把 ROS Resource 尚未定义的根字段无损暂存到 config。
 
-    ``Resource`` msg 没有 barcode/sites 字段：根字段形态
-    （ResourceDict dump）的条码归位为 PLR Barcode dict，sites[] 原样归位；
-    接收端再经 ResourceDict 唯一漏斗提升。老形态（config 自带）原样不动。
+    ``Resource`` msg 没有 barcode/sites/template_name 字段：根字段形态
+    （ResourceDict dump）的条码归位为 PLR Barcode dict，sites[]/template_name
+    归位并做冲突校验；接收端再经 ResourceDict 唯一漏斗提升。
     """
     config = dict(x.get("config") or {})
     barcode = x.get("barcode", "")
@@ -179,17 +179,24 @@ def obtain_config_with_barcode(x: dict):
             "symbology": x.get("barcode_symbology", "") or "",
             "position_on_resource": "front",
         }
-    if x.get("sites") is not None and "sites" not in config:
+    if x.get("template_name"):
+        if config.get("template_name") not in (None, x["template_name"]):
+            raise ValueError("根字段 template_name 与 config.template_name 冲突")
+        config["template_name"] = x["template_name"]
+    if x.get("sites") is not None:
+        if config.get("sites") is not None and config["sites"] != x["sites"]:
+            raise ValueError("根字段 sites 与 config.sites 冲突")
         config["sites"] = x["sites"]
     return config
+
 
 def obtain_data_with_uuid(x: dict):
     from unilabos.resources.resource_tracker import TRACKER_STATE_KEYS
 
-    # 液体状态根字段形态（liquids 等）组装回 data，msg 通路保持老完整形态；老形态原样不动
     data = dict(x.get("data") or {})
+    # ROS Resource 尚无独立 VolumeTracker 字段，临时组装回旧 data 形态传输。
     for state_key in TRACKER_STATE_KEYS:
-        if x.get(state_key) is not None and state_key not in data:
+        if x.get(state_key) is not None:
             data[state_key] = x[state_key]
     data["unilabos_uuid"] = x.get("uuid", None)
     return data

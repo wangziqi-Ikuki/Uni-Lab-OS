@@ -53,7 +53,12 @@ from unilabos.resources.liquids import apply_substances, resolve_site_spot
 from unilabos.resources.graphio import (
     initialize_resources,
 )
+from unilabos.resources.extra_keys import EXTRA_SAMPLE_UUID, EXTRA_UPDATE_RESOURCE_SITE
 from unilabos.resources.plr_additional_res_reg import register
+from unilabos.resources.resource_state import (
+    load_all_state_with_unilabos,
+    serialize_all_state_with_unilabos,
+)
 from unilabos.ros.msgs.message_converter import (
     String,
     convert_to_ros_msg,
@@ -77,7 +82,6 @@ from unilabos.resources.resource_tracker import (
     ResourceTreeSet,
     ResourceTreeInstance,
     ResourceDictInstance,
-    EXTRA_SAMPLE_UUID,
     PARAM_SAMPLE_UUIDS,
     JSON_UNILABOS_PARAM,
 )
@@ -983,8 +987,8 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                 extra = getattr(plr_resource, "unilabos_extra", {})
                 if len(extra):
                     self.lab_logger().info(f"发现物料{plr_resource}额外参数: " + str(extra))
-                if "update_resource_site" in extra:
-                    additional_add_params["site"] = extra["update_resource_site"]
+                if EXTRA_UPDATE_RESOURCE_SITE in extra:
+                    additional_add_params["site"] = extra[EXTRA_UPDATE_RESOURCE_SITE]
                 site = additional_add_params.get("site", None)
                 spec = inspect.signature(parent_resource.assign_child_resource)
                 if "spot" in spec.parameters:
@@ -1155,7 +1159,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                 if isinstance(plr_resource, ResourceDictInstance):
                     self._lab_logger.info(f"跳过 非资源{plr_resource.res_content.name} 的更新")
                     continue
-                states = plr_resource.serialize_all_state()
+                states = serialize_all_state_with_unilabos(plr_resource)
                 original_instance: ResourcePLR = self.resource_tracker.figure_resource(
                     {"uuid": tree.root_node.res_content.uuid}, try_mode=False
                 )
@@ -1205,7 +1209,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     parent_appended = True
                 else:
                     # 判断是否变更了resource_site，重新登记
-                    target_site = original_instance.unilabos_extra.get("update_resource_site")
+                    target_site = original_instance.unilabos_extra.get(EXTRA_UPDATE_RESOURCE_SITE)
                     sites = (
                         original_parent_resource.sites
                         if original_parent_resource is not None and hasattr(original_parent_resource, "sites")
@@ -1223,12 +1227,17 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                             # 只有itemized_carrier在使用，准备弃用
                             site_index = sites.index(original_instance)
                         except ValueError:
-                            # dict 类型的 sites: 通过name匹配
+                            # dict 类型的 Sites：规范协议按占用物料 UUID 匹配，旧数据回退 name。
                             for idx, site in enumerate(sites):
-                                if original_instance.name == site["occupied_by"]:
+                                occupied_uuid = site.get("occupied_material_uuid")
+                                occupied_name = site.get("occupied_by")
+                                if (
+                                    occupied_uuid
+                                    and occupied_uuid == getattr(original_instance, "unilabos_uuid", None)
+                                ) or (occupied_name and original_instance.name == occupied_name):
                                     site_index = idx
                                     break
-                                # 默认资源会放到000，导致匹配site，后面严格按照occupied_by来匹配
+                                # 默认资源会放到000，后续必须按 occupied_material_uuid 精确匹配。
                                 # elif (original_instance.location.x == site["position"]["x"] and original_instance.location.y == site["position"]["y"] and original_instance.location.z == site["position"]["z"]):
                                 #     site_index = idx
                                 #     break
@@ -1254,7 +1263,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                 original_instance.location = plr_resource.location
                 original_instance.rotation = plr_resource.rotation
                 original_instance.barcode = plr_resource.barcode
-                original_instance.load_all_state(states)
+                load_all_state_with_unilabos(original_instance, states)
                 child_count = len(original_instance.get_all_children())
                 self.lab_logger().info(
                     f"更新了资源属性 {plr_resource}[{tree.root_node.res_content.uuid}] " f"及其子节点 {child_count} 个"

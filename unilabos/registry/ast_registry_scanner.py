@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from unilabos.registry.utils import resolve_registry_displayname
+from unilabos.resources.site_definition import normalize_available_sites
 
 
 # ---------------------------------------------------------------------------
@@ -36,7 +37,7 @@ from unilabos.registry.utils import resolve_registry_displayname
 
 MAX_SCAN_DEPTH = 10      # 最大目录递归深度
 MAX_SCAN_FILES = 1000    # 最大扫描文件数量
-_CACHE_VERSION = 8       # 缓存格式版本号，格式变更时递增
+_CACHE_VERSION = 9       # 缓存格式版本号，格式变更时递增（合并 site-model + error-decision 后递增）
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 # 合法的装饰器来源模块
@@ -366,6 +367,7 @@ def _parse_file(
 
     # Build import map from the file (includes same-file class defs)
     import_map = _collect_imports(tree, module_path)
+    literal_constants = _collect_literal_constants(tree)
 
     devices: List[dict] = []
     resources: List[dict] = []
@@ -376,6 +378,14 @@ def _parse_file(
             device_decorator = _find_decorator(node, "device")
             if device_decorator is not None and _is_registry_decorator("device", import_map):
                 device_args = _extract_decorator_args(device_decorator, import_map)
+                # Site 数组通常较长，允许装饰器引用本文件中的静态字面量常量。
+                # AST 扫描仍不执行用户代码，也不解析导入模块里的动态对象。
+                for key in ("available_sites", "id_meta"):
+                    value = device_args.get(key)
+                    if isinstance(value, str):
+                        constant_name = value.rsplit(":", 1)[-1]
+                        if constant_name in literal_constants:
+                            device_args[key] = literal_constants[constant_name]
                 class_body = _extract_class_body(node, import_map)
 
                 # Support ids + id_meta (multi-device) or id (single device)
@@ -400,6 +410,9 @@ def _parse_file(
                     "version": device_args.get("version", "1.0.0"),
                     "device_type": _detect_class_type(node, import_map),
                     "handles": device_args.get("handles", []),
+                    "available_sites": normalize_available_sites(
+                        device_args.get("available_sites")
+                    ),
                     "model": device_args.get("model"),
                     "hardware_interface": device_args.get("hardware_interface"),
                     "metadata": device_args.get("metadata") or {},
@@ -416,6 +429,7 @@ def _parse_file(
                     overrides = id_meta.get(did, {})
                     for key in (
                         "handles",
+                        "available_sites",
                         "description",
                         "displayname",
                         "icon",
@@ -426,6 +440,8 @@ def _parse_file(
                         if key in overrides:
                             if key == "metadata" and isinstance(overrides[key], dict):
                                 meta[key] = {**(base_meta.get("metadata") or {}), **overrides[key]}
+                            elif key == "available_sites":
+                                meta[key] = normalize_available_sites(overrides[key])
                             else:
                                 meta[key] = overrides[key]
                     meta["displayname"] = resolve_registry_displayname(meta.get("displayname"), did)
@@ -453,6 +469,29 @@ def _parse_file(
                 resources.append(res_meta)
 
     return devices, resources
+
+
+def _collect_literal_constants(tree: ast.Module) -> Dict[str, Any]:
+    """收集模块根级的安全字面量常量，不执行任何用户代码。"""
+
+    result: Dict[str, Any] = {}
+    for statement in tree.body:
+        target: Optional[ast.Name] = None
+        value: Optional[ast.expr] = None
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            if isinstance(statement.targets[0], ast.Name):
+                target = statement.targets[0]
+                value = statement.value
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            target = statement.target
+            value = statement.value
+        if target is None or value is None:
+            continue
+        try:
+            result[target.id] = ast.literal_eval(value)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            continue
+    return result
 
 
 def _find_init_in_class(cls_node: ast.ClassDef) -> Optional[ast.FunctionDef]:

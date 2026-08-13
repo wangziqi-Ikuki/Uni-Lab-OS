@@ -18,6 +18,7 @@ from unilabos.devices.workstation.bioyond_studio.station import BioyondWorkstati
 # from unilabos.devices.workstation.bioyond_studio.config import API_CONFIG, ...
 from unilabos.devices.workstation.workstation_http_service import WorkstationHTTPService
 from unilabos.resources.bioyond.decks import BIOYOND_YB_Deck
+from unilabos.resources.extra_keys import EXTRA_UPDATE_RESOURCE_SITE
 from unilabos.utils.log import logger
 from unilabos.registry.registry import lab_registry
 
@@ -1953,8 +1954,8 @@ class BioyondCellWorkstation(BioyondWorkstation):
         # })
         print("resource_tree_transfer", plr_resource, parent_resource)
         if hasattr(plr_resource, "unilabos_extra") and plr_resource.unilabos_extra:
-            if "update_resource_site" in plr_resource.unilabos_extra:
-                site = plr_resource.unilabos_extra["update_resource_site"]
+            if EXTRA_UPDATE_RESOURCE_SITE in plr_resource.unilabos_extra:
+                site = plr_resource.unilabos_extra[EXTRA_UPDATE_RESOURCE_SITE]
                 plr_model = plr_resource.model
                 board_type = None
                 for key, (moudle_name,moudle_uuid) in self.bioyond_config['material_type_mappings'].items():
