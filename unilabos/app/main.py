@@ -1956,21 +1956,30 @@ def main():
 
         # Host/Slave 连接、心跳和 ROS 组网配置由 Edge 微后端拥有。
         # HostNode 稍后创建时只向已启动的服务挂接运行时资源树。
-        from unilabos.app.scheduler.host_network import setup_host_network_service
-        from unilabos.config.config import HostLinkConfig
-
-        host_network = setup_host_network_service()
-        if host_network is not None:
-            print_status(
-                f"Edge 微后端已监听 Slave 连接: "
-                f"{HostLinkConfig.bind}:{host_network.server.port}",
-                "info",
+        # 例外：--backend hostlink 时 HostLink TCP server 由 backend 运行时
+        # （HostLinkBackendRuntime）拥有，它自带设备 RPC/资源 handler，
+        # 这里不再启动 Edge 微后端的组网服务（否则端口冲突且 handler 不同）。
+        if args_dict["backend"] != "hostlink":
+            from unilabos.app.scheduler.host_network import (
+                setup_host_network_service,
             )
+            from unilabos.config.config import HostLinkConfig
+
+            host_network = setup_host_network_service()
+            if host_network is not None:
+                print_status(
+                    f"Edge 微后端已监听 Slave 连接: "
+                    f"{HostLinkConfig.bind}:{host_network.server.port}",
+                    "info",
+                )
     else:
         print_status("SlaveMode跳过Websocket连接")
-        from unilabos.app.scheduler.host_network import setup_slave_network_client
+        if args_dict["backend"] != "hostlink":
+            from unilabos.app.scheduler.host_network import (
+                setup_slave_network_client,
+            )
 
-        setup_slave_network_client(device_ids=slave_device_ids)
+            setup_slave_network_client(device_ids=slave_device_ids)
 
     args_dict["resources_mesh_config"] = {}
     args_dict["resources_edge_config"] = resource_edge_info
