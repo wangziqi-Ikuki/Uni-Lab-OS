@@ -69,6 +69,17 @@ class RosNetworkInfo:
         )
 
 
+def validate_domain_id(domain_id: Optional[int]) -> Optional[int]:
+    """校验可移植的 ROS2 domain id 范围（0-232）。"""
+
+    if domain_id is None:
+        return None
+    value = int(domain_id)
+    if not 0 <= value <= 232:
+        raise ValueError("ROS domain id must be between 0 and 232")
+    return value
+
+
 def build_host_ros_info(
     host_ip: str = "",
     domain_id: Optional[int] = None,
@@ -158,6 +169,34 @@ def parse_host_port(endpoint: str) -> Tuple[str, int]:
     if not 1 <= port <= 65535:
         raise ValueError(f"port out of range in endpoint: {endpoint!r}")
     return host, port
+
+
+def parse_host_target(endpoint: str, default_port: int) -> Tuple[str, int]:
+    """解析 HostNode 地址（端口可省略，省略时用 ``default_port``）。"""
+
+    value = str(endpoint or "").strip()
+    if not value:
+        raise ValueError("HostNode address cannot be empty")
+    if value.startswith("["):
+        close = value.find("]")
+        if close <= 1:
+            raise ValueError(f"invalid HostNode address: {endpoint!r}")
+        host = value[1:close]
+        remainder = value[close + 1 :]
+        if not remainder:
+            return host, int(default_port)
+        if not remainder.startswith(":"):
+            raise ValueError(f"invalid HostNode address: {endpoint!r}")
+        return parse_host_port(value)
+    if value.count(":") == 1:
+        host, port_text = value.rsplit(":", 1)
+        if port_text.isdigit():
+            return parse_host_port(value)
+        raise ValueError(f"invalid HostNode address: {endpoint!r}")
+    if value.count(":") > 1:
+        # 无方括号的 IPv6 且未带端口
+        return value, int(default_port)
+    return value, int(default_port)
 
 
 def format_host_port(host: str, port: int) -> str:

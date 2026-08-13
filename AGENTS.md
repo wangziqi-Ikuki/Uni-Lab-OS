@@ -7,13 +7,13 @@ Also follow the monorepo-level rules in `../AGENTS.md`.
 ## Build & Development
 
 ```bash
-# Install in editable mode (requires mamba env with python 3.11)
+# Install in editable mode (requires mamba env with Python 3.12 / ROS 2 Jazzy)
 pip install -e .
 uv pip install -r unilabos/utils/requirements.txt
 
 # Run with a device graph
-unilab --graph <graph.json> --config <config.py> --backend ros
-unilab --graph <graph.json> --config <config.py> --backend simple  # no ROS2 needed
+unilab --graph <graph.json> --config <config.py> --backend ros2
+unilab --graph <graph.json> --config <config.py> --backend basic  # no ROS2 runtime
 
 # Common CLI flags
 unilab --app_bridges websocket fastapi    # communication bridges
@@ -36,7 +36,7 @@ pytest tests/resources/test_resourcetreeset.py::TestClassName::test_method  # si
 
 ### Startup Flow
 
-`unilab` CLI → `unilabos/app/main.py:main()` → loads config → builds registry → reads device graph (JSON/GraphML) → starts backend thread (ROS2/simple) → starts FastAPI web server + WebSocket client.
+`unilab` CLI → `unilabos/app/main.py:main()` → loads config → builds registry → reads device graph (JSON/GraphML) → starts the selected backend (`basic`/`ros2`/`dora`) → starts only the bridges supported by that backend.
 
 ### Core Layers
 
@@ -75,7 +75,7 @@ Example device graphs and experiment configs are in `unilabos/test/experiments/`
 ## Code Conventions
 
 - Code comments and log messages in simplified Chinese
-- Python 3.11+, type hints expected
+- Python 3.12+, type hints expected
 - Pydantic models for data validation (`resource_tracker.py`)
 - Singleton pattern via `@singleton` decorator (`utils/decorator.py`)
 - Dynamic class loading via `utils/import_manager.py` — device classes resolved at runtime from registry YAML paths

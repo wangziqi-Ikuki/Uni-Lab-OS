@@ -37,6 +37,7 @@ from unilabos_msgs.action import SendCmd, StrSingleInput
 from unilabos_msgs.srv._serial_command import SerialCommand_Request, SerialCommand_Response
 
 from unilabos.config.config import BasicConfig, HOST_NODE_REGISTRY_NAME
+from unilabos.device_runtime.node import DeviceNode
 from unilabos.registry.decorators import get_topic_config
 from unilabos.registry.action_policy import (
     ActionDecisionOutcome,
@@ -402,6 +403,8 @@ class PropertyPublisher:
                 value = self._normalize_value(value)
                 msg = convert_to_ros_msg(self.msg_type, value)
                 self.publisher_.publish(msg)
+                # backend 中立状态监听（hostlink/basic 状态同步复用同一挂钩）
+                self.node.emit_status(self.name, value)
                 # self.node.lab_logger().trace(f"【.publish_property】属性 {self.name} 发布成功")
         except Exception as e:
             topic = getattr(self.publisher_, "topic", self.name)
@@ -419,13 +422,21 @@ class PropertyPublisher:
         self.timer = self.node.create_timer(self.timer_period, self.publish_property)
 
 
-class BaseROS2DeviceNode(Node, Generic[T]):
+class BaseROS2DeviceNode(Node, DeviceNode, Generic[T]):
     """
     ROS2设备节点基类
 
     这个类提供了ROS2设备节点的基本功能，包括属性发布、动作服务等。
     通过泛型参数T来指定具体的设备类型。
+
+    同时混入 backend 中立的 :class:`DeviceNode` 接口：驱动只依赖通用 Node
+    方法（create_task / publish_topic / call_device_action / emit_status 等）
+    时可以在 ros2 / hostlink / basic backend 间迁移；rclpy.Node 的同名原生
+    实现（create_publisher / create_timer / declare_parameter …）在 MRO 中
+    优先，ROS2 路径行为不变。
     """
+
+    backend_name = "ros2"
 
     @property
     def identifier(self):
@@ -835,9 +846,19 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             callback_group = self.callback_group
         await ROS2DeviceNode.async_wait_for(self, rel_time, callback_group)
 
-    @classmethod
-    async def create_task(cls, func, trace_error=True, **kwargs) -> Task:
-        return ROS2DeviceNode.run_async_func(func, trace_error, **kwargs)
+    def create_task(self, coroutine, trace_error=True, **kwargs) -> Task:
+        """Schedule a coroutine while accepting the legacy async-function form."""
+
+        if callable(coroutine):
+            return self.run_async_func(
+                coroutine,
+                trace_error,
+                **kwargs,
+            )
+        if kwargs:
+            raise TypeError("协程对象不能再接收额外关键字参数")
+
+        return rclpy.get_global_executor().create_task(coroutine)
 
     async def update_resource(self, resources: List["ResourcePLR"]):
         r = SerialCommand.Request()

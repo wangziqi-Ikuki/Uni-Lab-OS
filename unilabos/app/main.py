@@ -164,6 +164,81 @@ def load_config_from_file(config_path):
         load_config(config_path)
 
 
+def _apply_hostlink_cli(args_dict: Dict[str, Any], *, is_slave: bool) -> None:
+    """在配置文件和环境变量之后应用 HostLink 命令行覆盖。"""
+
+    from unilabos.config.config import HostLinkConfig
+    from unilabos.hostlink.ros_assist import parse_host_target, validate_domain_id
+
+    host_node_ip = str(args_dict.get("host_node_ip") or "").strip()
+    if host_node_ip:
+        host, hostlink_port = parse_host_target(host_node_ip, HostLinkConfig.port)
+        HostLinkConfig.port = hostlink_port
+        if is_slave:
+            HostLinkConfig.host = host
+        else:
+            HostLinkConfig.advertise_ip = host
+
+    explicit_port = args_dict.get("hostlink_port")
+    if explicit_port is not None:
+        if not 1 <= int(explicit_port) <= 65535:
+            raise ValueError("--hostlink-port must be between 1 and 65535")
+        HostLinkConfig.port = int(explicit_port)
+
+    hostlink_bind = args_dict.get("hostlink_bind")
+    if hostlink_bind is not None:
+        HostLinkConfig.bind = str(hostlink_bind).strip()
+        if not HostLinkConfig.bind:
+            raise ValueError("--hostlink-bind cannot be empty")
+
+    advertise_ip = args_dict.get("hostlink_advertise_ip")
+    if advertise_ip is not None:
+        HostLinkConfig.advertise_ip = str(advertise_ip).strip()
+        if not HostLinkConfig.advertise_ip:
+            raise ValueError("--hostlink-advertise-ip cannot be empty")
+
+    if args_dict.get("disable_hostlink", False):
+        HostLinkConfig.enable = False
+
+    if is_slave and HostLinkConfig.host:
+        print_status(
+            f"Slave HostNode: {HostLinkConfig.host}:{HostLinkConfig.port}",
+            "info",
+        )
+
+    timeout_fields = {
+        "hostlink_heartbeat_interval": "heartbeat_interval",
+        "hostlink_heartbeat_timeout": "heartbeat_timeout",
+        "hostlink_connect_timeout": "connect_timeout",
+        "hostlink_request_timeout": "request_timeout",
+    }
+    for argument, field in timeout_fields.items():
+        value = args_dict.get(argument)
+        if value is None:
+            continue
+        if float(value) <= 0:
+            raise ValueError(f"--{argument.replace('_', '-')} must be greater than 0")
+        setattr(HostLinkConfig, field, float(value))
+
+    ros_domain_id = validate_domain_id(args_dict.get("ros_domain_id"))
+    if ros_domain_id is not None:
+        # 写环境变量（本进程 rclpy.init 与子进程/命令行工具生效）；host 同时记入
+        # HostLinkConfig 经握手统一下发全网；slave 连上 host 后以下发值为准。
+        HostLinkConfig.ros_domain_id = str(ros_domain_id)
+        os.environ["ROS_DOMAIN_ID"] = str(ros_domain_id)
+        print_status(f"ROS_DOMAIN_ID = {ros_domain_id}", "info")
+    if args_dict.get("ros_discovery_range") is not None:
+        HostLinkConfig.ros_discovery_range = args_dict["ros_discovery_range"]
+    if args_dict.get("ros_static_peers") is not None:
+        HostLinkConfig.ros_static_peers = str(args_dict["ros_static_peers"]).strip()
+    if args_dict.get("ros_discovery_server") is not None:
+        HostLinkConfig.ros_discovery_server = str(
+            args_dict["ros_discovery_server"]
+        ).strip()
+    if args_dict.get("no_ros_assist", False):
+        HostLinkConfig.ros_assist_apply = False
+
+
 def convert_argv_dashes_to_underscores(args: argparse.ArgumentParser):
     # easier for user input, easier for dev search code
     option_strings = list(args._option_string_actions.keys())
@@ -341,17 +416,30 @@ def parse_args():
         default=None,
         help="Path to the working directory",
     )
+    from unilabos.app.backend import BACKEND_NAMES, backend_cli_value
+
     parser.add_argument(
         "--backend",
-        choices=["ros", "dora", "simple", "automancer"],
-        default="ros",
-        help="Choose the backend to run with: 'ros', 'dora', 'simple', or 'automancer'.",
+        type=backend_cli_value,
+        choices=BACKEND_NAMES,
+        default="ros2",
+        metavar="{basic,hostlink,ros2,dora}",
+        help=(
+            "Runtime backend: basic (in-process), hostlink (distributed, no "
+            "ROS), ros2 (default), or dora. "
+            "Legacy aliases 'simple' and 'ros' remain accepted."
+        ),
     )
     parser.add_argument(
         "--app_bridges",
-        nargs="+",
-        default=["websocket", "fastapi"],
-        help="Bridges to connect to: websocket (legacy), edge_control (production), fastapi.",
+        nargs="*",
+        default=None,
+        help=(
+            "Application bridges: websocket (legacy), edge_control (production), fastapi. "
+            "Defaults are backend-specific: ros2 enables websocket and fastapi; "
+            "basic/hostlink/dora enable none. Pass the flag with no values to "
+            "disable all bridges explicitly."
+        ),
     )
     parser.add_argument(
         "--material_source",
@@ -433,6 +521,8 @@ def parse_args():
     )
     parser.add_argument(
         "--is_slave",
+        "--is-slave",
+        dest="is_slave",
         action="store_true",
         help="Run the backend as slave node (without host privileges).",
     )
@@ -457,12 +547,113 @@ def parse_args():
         "Material queries and ROS discovery assist go through this channel.",
     )
     parser.add_argument(
+        "--host_node_ip",
+        "--host-node-ip",
+        dest="host_node_ip",
+        default="",
+        help=(
+            "Slave 连接的 HostNode IP/主机名，可兼容写成 ip:port（等价于 "
+            "--hostlink_addr）；建议端口单独使用 --hostlink-port。"
+        ),
+    )
+    parser.add_argument(
+        "--hostlink_port",
+        "--hostlink-port",
+        dest="hostlink_port",
+        type=int,
+        default=None,
+        help="HostLink TCP 端口；Host 监听、Slave 连接，默认 7302。",
+    )
+    parser.add_argument(
+        "--hostlink_bind",
+        "--hostlink-bind",
+        dest="hostlink_bind",
+        default=None,
+        help="HostLink 在 Host 上的监听地址，默认 0.0.0.0；Slave 忽略。",
+    )
+    parser.add_argument(
+        "--hostlink_advertise_ip",
+        "--hostlink-advertise-ip",
+        dest="hostlink_advertise_ip",
+        default=None,
+        help="Host 向 Slave 发布的可达 IP；多网卡环境建议显式指定。",
+    )
+    parser.add_argument(
+        "--disable_hostlink",
+        "--disable-hostlink",
+        dest="disable_hostlink",
+        action="store_true",
+        help=(
+            "关闭 HostLink；ROS2 使用原有发现和注册流程。"
+            "不能与 --backend hostlink 同时使用。"
+        ),
+    )
+    parser.add_argument(
+        "--hostlink_heartbeat_interval",
+        "--hostlink-heartbeat-interval",
+        dest="hostlink_heartbeat_interval",
+        type=float,
+        default=None,
+        help="Slave 心跳发送间隔（秒），默认 5。",
+    )
+    parser.add_argument(
+        "--hostlink_heartbeat_timeout",
+        "--hostlink-heartbeat-timeout",
+        dest="hostlink_heartbeat_timeout",
+        type=float,
+        default=None,
+        help="Host 判定 Slave 离线的心跳超时（秒），默认 15。",
+    )
+    parser.add_argument(
+        "--hostlink_connect_timeout",
+        "--hostlink-connect-timeout",
+        dest="hostlink_connect_timeout",
+        type=float,
+        default=None,
+        help="单次 HostLink TCP 连接/握手超时（秒），默认 5。",
+    )
+    parser.add_argument(
+        "--hostlink_request_timeout",
+        "--hostlink-request-timeout",
+        dest="hostlink_request_timeout",
+        type=float,
+        default=None,
+        help="HostLink 控制请求超时（秒），默认 10。",
+    )
+    parser.add_argument(
         "--ros_domain_id",
+        "--ros-domain-id",
+        dest="ros_domain_id",
         type=int,
         default=None,
         help="ROS_DOMAIN_ID for this process. Host: also advertised to slaves via "
         "HostLink handshake (network-wide domain). Slave: local fallback only — "
             "the value downloaded from host wins once connected.",
+    )
+    parser.add_argument(
+        "--ros_discovery_range",
+        "--ros-discovery-range",
+        dest="ros_discovery_range",
+        choices=["SYSTEM_DEFAULT", "SUBNET", "LOCALHOST", "OFF"],
+        default=None,
+        help="Host 下发的 ROS_AUTOMATIC_DISCOVERY_RANGE。",
+    )
+    parser.add_argument(
+        "--ros_static_peers",
+        "--ros-static-peers",
+        dest="ros_static_peers",
+        default=None,
+        help="Host 发布的 ROS_STATIC_PEERS，多个地址用分号分隔。",
+    )
+    parser.add_argument(
+        "--no_ros_assist",
+        "--no-ros-assist",
+        dest="no_ros_assist",
+        action="store_true",
+        help=(
+            "ROS2 backend：保留 HostLink 设备发现和心跳，"
+            "但不应用 Host 下发的 ROS2 环境。"
+        ),
     )
     parser.add_argument(
         "--ros_discovery_port",
@@ -473,6 +664,8 @@ def parse_args():
     )
     parser.add_argument(
         "--ros_discovery_server",
+        "--ros-discovery-server",
+        dest="ros_discovery_server",
         type=str,
         default=None,
         help="Use an external Fast DDS discovery server (ip:port), or 'off' to "
@@ -480,6 +673,8 @@ def parse_args():
     )
     parser.add_argument(
         "--slave_no_host",
+        "--slave-no-host",
+        dest="slave_no_host",
         action="store_true",
         help="Allow an intentional offline Slave start without waiting for Host. "
         "HostLink continues reconnecting in the background and local ROS config is used.",
@@ -501,13 +696,21 @@ def parse_args():
         help="Configuration file path, supports .py format Python config files",
     )
     parser.add_argument(
+        "--port_management",
+        "--port-management",
         "--port",
+        dest="port_management",
         type=int,
         default=None,
-        help="Port for web service information page",
+        help=(
+            "管理端 HTTP/Web API 端口，状态页和主微前端使用，默认 8002；"
+            "--port 是兼容缩写，不影响 HostLink TCP 端口。"
+        ),
     )
     parser.add_argument(
         "--disable_browser",
+        "--disable-browser",
+        dest="disable_browser",
         action="store_true",
         help="Disable opening information page on startup",
     )
@@ -937,6 +1140,23 @@ def main():
     args = parser.parse_args()
     args_dict = vars(args)
 
+    from unilabos.app.backend import (
+        BackendConfigurationError,
+        resolve_backend_selection,
+    )
+
+    try:
+        backend_selection = resolve_backend_selection(
+            args_dict["backend"],
+            args_dict.get("app_bridges"),
+            is_slave=args_dict.get("is_slave", False),
+            visual=args_dict.get("visual", "disable"),
+        )
+    except BackendConfigurationError as exc:
+        parser.error(str(exc))
+    args_dict["backend"] = backend_selection.name
+    args_dict["app_bridges"] = list(backend_selection.app_bridges)
+
     # doctor 子命令：组网诊断，不加载完整环境（net 甚至不 import rclpy），提前处理并退出
     if args_dict.get("command") == "doctor":
         from unilabos.hostlink.doctor import run_doctor
@@ -1252,7 +1472,11 @@ def main():
 
     # Material client derives its embedded URL from the host web port, so
     # resolve host/slave role and port before any optional startup query.
-    BasicConfig.port = args_dict["port"] if args_dict["port"] else BasicConfig.port
+    BasicConfig.port = (
+        args_dict["port_management"]
+        if args_dict.get("port_management")
+        else BasicConfig.port
+    )
     BasicConfig.is_host_mode = not args_dict.get("is_slave", False)
     try:
         BasicConfig.host_node_name = resolve_host_node_name(
@@ -1336,7 +1560,11 @@ def main():
     BasicConfig.extra_resource = args_dict.get("extra_resource", False)
     if BasicConfig.extra_resource:
         print_status("启用额外资源加载：将加载lab_开头的labware资源定义", "info")
-    BasicConfig.communication_protocol = "websocket"
+    BasicConfig.backend = args_dict["backend"]
+    BasicConfig.app_bridges = tuple(args_dict["app_bridges"])
+    BasicConfig.communication_protocol = (
+        "websocket" if "websocket" in BasicConfig.app_bridges else ""
+    )
     # HostLink：--hostlink_addr "addr[:port]"；slave 填 host 地址，host 填监听地址
     hostlink_addr = (args_dict.get("hostlink_addr") or "").strip()
     if hostlink_addr:
@@ -1356,28 +1584,21 @@ def main():
         from unilabos.config.config import HostLinkConfig
 
         HostLinkConfig.ros_discovery_port = int(ros_discovery_port)
-    ros_discovery_server = args_dict.get("ros_discovery_server")
-    if ros_discovery_server is not None:
+    # 其余 HostLink / ROS 组网 CLI 覆盖统一在此应用（含 --host_node_ip、
+    # --hostlink_port/bind/advertise、超时、--ros_domain_id、发现范围/静态对端等）
+    _apply_hostlink_cli(args_dict, is_slave=not BasicConfig.is_host_mode)
+    # ROS2 backend 用 HostLink 辅助发现；hostlink backend 则在同一 TCP 长连接上
+    # 直接同步设备描述/状态和执行设备动作，不导入 ROS。
+    if args_dict["backend"] == "hostlink":
         from unilabos.config.config import HostLinkConfig
 
-        HostLinkConfig.ros_discovery_server = str(ros_discovery_server).strip()
-    # --ros_domain_id：写环境变量（本进程 rclpy.init 与子进程/命令行工具生效）；
-    # host 同时记入 HostLinkConfig 经握手统一下发全网；slave 连上 host 后以下发值为准
-    ros_domain_id = args_dict.get("ros_domain_id")
-    if ros_domain_id is not None:
-        from unilabos.config.config import HostLinkConfig
-
-        os.environ["ROS_DOMAIN_ID"] = str(ros_domain_id)
-        HostLinkConfig.ros_domain_id = str(ros_domain_id)
-        print_status(
-            f"ROS_DOMAIN_ID = {ros_domain_id}"
-            + (
-                "（host 将经 HostLink 下发全网）"
-                if BasicConfig.is_host_mode
-                else "（slave 本地兜底值）"
-            ),
-            "info",
-        )
+        if not HostLinkConfig.enable:
+            parser.error("--backend hostlink 不能与 --disable_hostlink 同时使用")
+        if not BasicConfig.is_host_mode and not str(HostLinkConfig.host or "").strip():
+            parser.error(
+                "--backend hostlink --is_slave 必须通过 --hostlink_addr ip[:port] "
+                "或 --host_node_ip 指定 Host"
+            )
     machine_name = platform.node()
     machine_name = "".join(
         [c if c.isalnum() or c == "_" else "_" for c in machine_name]
@@ -1769,14 +1990,15 @@ def main():
             )
             args_dict["resources_mesh_config"] = resource_visualization.resource_model
             start_backend(**args_dict)
-            server_thread = threading.Thread(
-                target=start_server,
-                kwargs=dict(
-                    open_browser=not BasicConfig.disable_browser,
-                    port=BasicConfig.port,
-                ),
-            )
-            server_thread.start()
+            if "fastapi" in args_dict["app_bridges"]:
+                server_thread = threading.Thread(
+                    target=start_server,
+                    kwargs=dict(
+                        open_browser=not BasicConfig.disable_browser,
+                        port=BasicConfig.port,
+                    ),
+                )
+                server_thread.start()
             asyncio.set_event_loop(asyncio.new_event_loop())
             try:
                 resource_visualization.start()
@@ -1789,7 +2011,7 @@ def main():
                     print_status(
                         "建议解决方案：\n"
                         "1. 激活Conda环境: conda activate unilab\n"
-                        "2. 或使用 --backend simple 参数\n"
+                        "2. 或使用 --backend basic 参数\n"
                         "3. 或使用 --visual disable 参数禁用可视化",
                         "info",
                     )
@@ -1798,23 +2020,34 @@ def main():
             while True:
                 time.sleep(1)
         else:
-            start_backend(**args_dict)
-            restart_requested = start_server(
-                open_browser=not args_dict["disable_browser"],
-                port=BasicConfig.port,
-            )
+            backend_thread = start_backend(**args_dict)
+            # 只有声明支持 FastAPI bridge 的 backend 才加载 Web 管理面；
+            # basic/hostlink/dora 直接守护 backend 线程。
+            if "fastapi" in args_dict["app_bridges"]:
+                restart_requested = start_server(
+                    open_browser=not args_dict["disable_browser"],
+                    port=BasicConfig.port,
+                )
+            else:
+                backend_thread.join()
+                restart_requested = False
             if restart_requested:
                 print_status("[Main] Restart requested, cleaning up...", "info")
                 cleanup_for_restart()
                 return
     else:
-        start_backend(**args_dict)
+        backend_thread = start_backend(**args_dict)
 
-        # 启动服务器（默认支持WebSocket触发重启）
-        restart_requested = start_server(
-            open_browser=not args_dict["disable_browser"],
-            port=BasicConfig.port,
-        )
+        # 启动服务器（默认支持WebSocket触发重启）；无 fastapi bridge 的
+        # backend（basic/hostlink/dora）不加载 Web 管理面，守护 backend 线程。
+        if "fastapi" in args_dict["app_bridges"]:
+            restart_requested = start_server(
+                open_browser=not args_dict["disable_browser"],
+                port=BasicConfig.port,
+            )
+        else:
+            backend_thread.join()
+            restart_requested = False
         if restart_requested:
             print_status("[Main] Restart requested, cleaning up...", "info")
             cleanup_for_restart()

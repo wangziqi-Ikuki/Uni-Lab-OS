@@ -8,7 +8,9 @@ from unilabos.hostlink.ros_assist import (
     build_host_ros_info,
     format_host_port,
     parse_host_port,
+    parse_host_target,
     use_connected_host,
+    validate_domain_id,
 )
 
 
@@ -113,3 +115,32 @@ class TestDirectedEndpoint:
     def test_invalid_endpoint_is_rejected(self, endpoint):
         with pytest.raises(ValueError):
             parse_host_port(endpoint)
+
+
+class TestHostTargetAndDomain:
+    """CLI 侧宽松地址解析（端口可省略）与 domain id 范围校验。"""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("10.0.0.8", ("10.0.0.8", 7302)),
+            ("host.local:7400", ("host.local", 7400)),
+            ("[fe80::1]:7500", ("fe80::1", 7500)),
+            ("fe80::1", ("fe80::1", 7302)),
+        ],
+    )
+    def test_parse_host_target(self, value, expected):
+        assert parse_host_target(value, 7302) == expected
+
+    def test_parse_host_target_rejects_non_numeric_port(self):
+        with pytest.raises(ValueError, match="invalid HostNode address"):
+            parse_host_target("host.local:not-a-port", 7302)
+
+    @pytest.mark.parametrize("value", [-1, 233])
+    def test_domain_id_portable_range(self, value: int):
+        with pytest.raises(ValueError, match="between 0 and 232"):
+            validate_domain_id(value)
+
+    def test_domain_id_passthrough(self):
+        assert validate_domain_id(None) is None
+        assert validate_domain_id(62) == 62

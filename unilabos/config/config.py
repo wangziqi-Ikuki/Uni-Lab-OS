@@ -13,6 +13,9 @@ _ROS_NODE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class BasicConfig:
+    # 运行时 backend 名称由 unilabos.app.backend 统一规范化。
+    backend: Literal["basic", "hostlink", "ros2", "dora"] = "ros2"
+    app_bridges: tuple = ("websocket", "fastapi")
     ak = ""
     sk = ""
     working_dir = ""

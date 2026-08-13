@@ -29,6 +29,15 @@ Detailed documentation can be found at:
 
 - [Online Documentation](https://deepmodeling.github.io/Uni-Lab-OS/)
 
+## Supported Runtime
+
+The current binary and development baseline is **Python 3.12.13 (`cp312`) + ROS 2
+Jazzy + NumPy 2**, using `robostack-jazzy::ros2-distro-mutex 0.15.*`. Python 3.11
+and ROS 2 Humble environments are legacy combinations and should not be upgraded in
+place or mixed with the Jazzy channels. See the
+[runtime and ABI baseline](docs/user_guide/runtime_baseline.md) for migration and
+verification instructions.
+
 ## Quick Start
 
 ### 1. Setup Conda Environment
@@ -43,21 +52,21 @@ Uni-Lab-OS recommends using `mamba` for environment management. Choose the packa
 
 ```bash
 # Create new environment
-mamba create -n unilab python=3.11.14
+mamba create -n unilab python=3.12.13
 mamba activate unilab
 
 # Option A: Standard installation (recommended for most users)
-mamba install uni-lab::unilabos -c robostack-staging -c conda-forge
+mamba install uni-lab::unilabos -c uni-lab -c conda-forge -c robostack-jazzy
 
 # Option B: For developers (editable mode development)
-mamba install uni-lab::unilabos-env -c robostack-staging -c conda-forge
+mamba install uni-lab::unilabos-env -c uni-lab -c conda-forge -c robostack-jazzy
 # Then install unilabos and dependencies:
 git clone https://github.com/deepmodeling/Uni-Lab-OS.git && cd Uni-Lab-OS
 pip install -e .
 uv pip install -r unilabos/utils/requirements.txt
 
 # Option C: Full installation (simulation/visualization)
-mamba install uni-lab::unilabos-full -c robostack-staging -c conda-forge
+mamba install uni-lab::unilabos-full -c uni-lab -c conda-forge -c robostack-jazzy
 ```
 
 **When to use which?**
@@ -95,6 +104,9 @@ with `--devices <pkg> --external_devices_only`, and read it when writing your ow
 Each repository README ships a step-by-step launch tutorial with verified output. For the underlying
 communication-sharing mechanism see [Best Practice Guide §11.5](https://deepmodeling.github.io/Uni-Lab-OS/user_guide/best_practice.html);
 to write a new driver from scratch see [Add Device](https://deepmodeling.github.io/Uni-Lab-OS/developer_guide/add_device.html).
+The main repository CI validates pinned revisions of both packages. It also runs the LAN demo shape
+as separate HostLink Host/Slave processes over loopback and an available non-loopback LAN IPv4,
+covering cross-device `@subscribe` followed by a remote device action.
 
 ## Message Format
 
