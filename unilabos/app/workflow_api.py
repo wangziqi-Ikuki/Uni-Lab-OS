@@ -326,6 +326,47 @@ def create_workflow_router(service: WorkflowService) -> APIRouter:
     def get_workflow_node_job(job_uuid: str) -> JSONResponse:
         return _success(service.get_workflow_node_job(job_uuid))
 
+    # 运行时只读读取端点：确认卡片 / 干预记录 / 多 attempt 归档渲染。
+    # 父资源（task/job）不存在 → not_found（code 3002）；存在但无记录 → data=[]。
+
+    @router.get("/workflow-tasks/{task_uuid}/manual-confirmations")
+    def list_manual_confirmations(
+        task_uuid: str,
+        limit: Optional[int] = Query(default=None, ge=1),
+        offset: int = Query(default=0, ge=0),
+    ) -> JSONResponse:
+        return _success(
+            service.list_manual_confirmations(task_uuid, limit=limit, offset=offset)
+        )
+
+    @router.get("/workflow-tasks/{task_uuid}/interventions")
+    def list_interventions(
+        task_uuid: str,
+        limit: Optional[int] = Query(default=None, ge=1),
+        offset: int = Query(default=0, ge=0),
+    ) -> JSONResponse:
+        return _success(
+            service.list_interventions(task_uuid, limit=limit, offset=offset)
+        )
+
+    @router.get("/workflow-node-jobs/{job_uuid}/results")
+    def list_job_results(
+        job_uuid: str,
+        limit: Optional[int] = Query(default=None, ge=1),
+        offset: int = Query(default=0, ge=0),
+    ) -> JSONResponse:
+        return _success(service.list_job_results(job_uuid, limit=limit, offset=offset))
+
+    @router.get("/workflow-node-jobs/{job_uuid}/feedback-history")
+    def list_job_feedback_history(
+        job_uuid: str,
+        limit: Optional[int] = Query(default=None, ge=1),
+        offset: int = Query(default=0, ge=0),
+    ) -> JSONResponse:
+        return _success(
+            service.list_job_feedback_history(job_uuid, limit=limit, offset=offset)
+        )
+
     @router.get("/workflows/{workflow_uuid}/authoring")
     def get_authoring(workflow_uuid: str) -> JSONResponse:
         return _success(service.get_authoring(workflow_uuid))

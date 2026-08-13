@@ -526,6 +526,58 @@ class WorkflowService:
         except StoreNotFound:
             raise WorkflowError("not_found") from None
 
+    # Runtime read endpoints（纯只读渲染面） ------------------------------
+
+    def _task_identity(self, task_uuid: str) -> str:
+        return self.get_workflow_task(task_uuid)["uuid"]
+
+    def _job_identity(self, job_uuid: str) -> str:
+        return self.get_workflow_node_job(job_uuid)["uuid"]
+
+    def list_manual_confirmations(
+        self,
+        task_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        return self._store.list_manual_confirmations(
+            self._task_identity(task_uuid), limit=limit, offset=offset
+        )
+
+    def list_interventions(
+        self,
+        task_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        return self._store.list_interventions(
+            self._task_identity(task_uuid), limit=limit, offset=offset
+        )
+
+    def list_job_results(
+        self,
+        job_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        return self._store.list_job_results(
+            self._job_identity(job_uuid), limit=limit, offset=offset
+        )
+
+    def list_job_feedback_history(
+        self,
+        job_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        return self._store.list_job_feedback_history(
+            self._job_identity(job_uuid), limit=limit, offset=offset
+        )
+
     def _build_execution_plan(
         self,
         graph: Dict[str, Any],

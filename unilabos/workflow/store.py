@@ -1138,6 +1138,88 @@ class WorkflowStore:
             raise StoreNotFound(f"workflow node job {job_uuid} not found")
         return self._job_row(row)
 
+    # Runtime read endpoints（纯只读，供前端渲染确认卡片/干预/归档） ----------
+
+    def list_manual_confirmations(
+        self,
+        task_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        self.get_task(task_uuid)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM workflow_manual_confirmation
+                WHERE workflow_task_uuid = ? AND deleted_at IS NULL
+                ORDER BY create_time, uuid
+                LIMIT ? OFFSET ?
+                """,
+                (task_uuid, -1 if limit is None else limit, offset),
+            ).fetchall()
+        return [self._manual_confirmation_row(row) for row in rows]
+
+    def list_interventions(
+        self,
+        task_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        self.get_task(task_uuid)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM workflow_intervention
+                WHERE workflow_task_uuid = ? AND deleted_at IS NULL
+                ORDER BY opened_at, uuid
+                LIMIT ? OFFSET ?
+                """,
+                (task_uuid, -1 if limit is None else limit, offset),
+            ).fetchall()
+        return [self._intervention_row(row) for row in rows]
+
+    def list_job_results(
+        self,
+        job_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        self.get_job(job_uuid)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM workflow_node_job_result
+                WHERE workflow_node_job_uuid = ? AND deleted_at IS NULL
+                ORDER BY committed_at, uuid
+                LIMIT ? OFFSET ?
+                """,
+                (job_uuid, -1 if limit is None else limit, offset),
+            ).fetchall()
+        return [self._job_result_row(row) for row in rows]
+
+    def list_job_feedback_history(
+        self,
+        job_uuid: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        self.get_job(job_uuid)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM workflow_node_job_feedback_history
+                WHERE workflow_node_job_uuid = ? AND deleted_at IS NULL
+                ORDER BY sequence
+                LIMIT ? OFFSET ?
+                """,
+                (job_uuid, -1 if limit is None else limit, offset),
+            ).fetchall()
+        return [self._job_feedback_row(row) for row in rows]
+
     # Authoring ----------------------------------------------------------
 
     def register_source(
@@ -1761,6 +1843,83 @@ class WorkflowStore:
             "started_at",
             "finished_at",
         )
+        return result
+
+    @classmethod
+    def _manual_confirmation_row(cls, row: sqlite3.Row) -> Dict[str, Any]:
+        result = {
+            **cls._base(row),
+            "workflow_task_uuid": row["workflow_task_uuid"],
+            "workflow_node_job_uuid": row["workflow_node_job_uuid"],
+            "status": row["status"],
+            "assignee_user_ids": _load(row["assignee_user_ids"], []),
+            "param": _load(row["param"], {}),
+            "opened_at": row["opened_at"],
+        }
+        cls._add_optional(
+            result,
+            row,
+            "confirmed_by",
+            "comment",
+            "decision_idempotency_key",
+            "deadline_at",
+            "decided_at",
+        )
+        return result
+
+    @classmethod
+    def _intervention_row(cls, row: sqlite3.Row) -> Dict[str, Any]:
+        result = {
+            **cls._base(row),
+            "workflow_task_uuid": row["workflow_task_uuid"],
+            "workflow_node_job_uuid": row["workflow_node_job_uuid"],
+            "edge_agent_uuid": row["edge_agent_uuid"],
+            "revision": row["revision"],
+            "status": row["status"],
+            "options": _load(row["options"], []),
+            "resume_control_status": row["resume_control_status"],
+            "selected_option": _load(row["selected_option"], {}),
+            "opened_at": row["opened_at"],
+        }
+        cls._add_optional(
+            result,
+            row,
+            "selected_option_id",
+            "decision_idempotency_key",
+            "edge_command_uuid",
+            "decided_at",
+        )
+        return result
+
+    @classmethod
+    def _job_result_row(cls, row: sqlite3.Row) -> Dict[str, Any]:
+        # 有意不输出 job_access_token_hash（执行凭据摘要，只属于运行时内部）。
+        result = {
+            **cls._base(row),
+            "workflow_node_job_uuid": row["workflow_node_job_uuid"],
+            "edge_command_uuid": row["edge_command_uuid"],
+            "idempotency_key": row["idempotency_key"],
+            "outcome": row["outcome"],
+            "return_info": _load(row["return_info"], {}),
+            "error_info": _load(row["error_info"], []),
+            "committed_at": row["committed_at"],
+        }
+        cls._add_optional(result, row, "consumed_at")
+        return result
+
+    @classmethod
+    def _job_feedback_row(cls, row: sqlite3.Row) -> Dict[str, Any]:
+        result = {
+            **cls._base(row),
+            "workflow_node_job_uuid": row["workflow_node_job_uuid"],
+            "sequence": row["sequence"],
+            "feedback_type": row["feedback_type"],
+            "data": _load(row["data"], {}),
+            "observed_at": row["observed_at"],
+            "received_at": row["received_at"],
+            "idempotency_key": row["idempotency_key"],
+        }
+        cls._add_optional(result, row, "published_at")
         return result
 
     @staticmethod
