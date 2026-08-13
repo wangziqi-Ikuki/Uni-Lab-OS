@@ -170,6 +170,34 @@ def test_device_site_adapter_upgrades_generic_device_template_name():
     assert site.template_name == "available_sites_test_device"
 
 
+def test_device_without_available_sites_still_gets_real_template_name():
+    """评审遗留②：无 available_sites 的设备也要升级通用 template_name。"""
+    device_config = _device_resource(sites=None)
+    assert device_config.res_content.template_name == "device"
+
+    apply_device_available_sites(
+        device_config,
+        {},  # 注册表没有 available_sites
+        "plain_registry_device",
+    )
+
+    resource = device_config.res_content
+    assert resource.template_name == "plain_registry_device"
+    assert resource.sites is None
+
+
+def test_device_without_available_sites_keeps_explicit_template_name():
+    """已明确指向其他模板的 template_name 不被覆盖。"""
+    device_config = _device_resource(sites=None)
+    payload = device_config.res_content.model_dump(by_alias=True)
+    payload["template_name"] = "custom_template"
+    device_config.res_content = ResourceDict.model_validate(payload)
+
+    apply_device_available_sites(device_config, {}, "plain_registry_device")
+
+    assert device_config.res_content.template_name == "custom_template"
+
+
 def test_device_site_adapter_rejects_fixed_definition_changes():
     device_config = _device_resource()
     registry_entry = {"available_sites": AVAILABLE_SITES}

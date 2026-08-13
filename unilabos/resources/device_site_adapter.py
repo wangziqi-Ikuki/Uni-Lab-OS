@@ -25,17 +25,29 @@ def apply_device_available_sites(
 
     definitions = normalize_available_sites(registry_entry.get("available_sites"))
     registry_entry["available_sites"] = definitions
-    if not definitions:
-        return
 
     resource = device_config.res_content
+    generic_template_names = {"", "device", str(resource.type)}
+    if not definitions:
+        # 评审遗留②：没有 available_sites 的设备此前完全绕过 Adapter，
+        # template_name 停留在 "device" 等通用占位值。这里同样升级为真实
+        # 注册表名，保证所有设备节点 template_name 语义一致。
+        if (
+            resource.type == "device"
+            and registry_name
+            and resource.template_name in generic_template_names
+        ):
+            payload = resource.model_dump(by_alias=True)
+            payload["template_name"] = registry_name
+            device_config.res_content = ResourceDict.model_validate(payload)
+        return
+
     if resource.type != "device":
         raise ValueError(
             f"available_sites 只能应用于设备，{resource.id} 的 type={resource.type!r}"
         )
 
     current_template_name = resource.template_name
-    generic_template_names = {"", "device", str(resource.type)}
     if (
         current_template_name not in generic_template_names
         and current_template_name != registry_name
