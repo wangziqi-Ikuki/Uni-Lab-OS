@@ -80,7 +80,7 @@ class HTTPClient:
         """
         # dump() 只调用一次，复用给文件保存和 HTTP 请求
         nodes_info = [x for xs in resources.dump() for x in xs]
-        old_uuids = {n.res_content.uuid: n for n in resources.all_nodes}
+        old_uuids = set(resources.all_nodes_uuid)
         payload = {"nodes": nodes_info, "mount_uuid": mount_uuid}
         body_bytes = _fast_dumps(payload)
         with open(os.path.join(BasicConfig.working_dir, "req_resource_tree_add.json"), "wb") as f:
@@ -118,13 +118,9 @@ class HTTPClient:
         else:
             logger.error(f"添加物料失败: {response.text}")
             logger.trace(f"添加物料失败: {nodes_info}")
-        for u, n in old_uuids.items():
-            if u in uuid_mapping:
-                n.res_content.uuid = uuid_mapping[u]
-                for c in n.children:
-                    c.res_content.parent_uuid = n.res_content.uuid
-            else:
-                logger.warning(f"资源UUID未更新: {u}")
+        resources.replace_resource_uuids(uuid_mapping)
+        for old_uuid in old_uuids - set(uuid_mapping):
+            logger.warning(f"资源UUID未更新: {old_uuid}")
         return uuid_mapping
 
     def resource_tree_get(self, uuid_list: List[str], with_children: bool) -> List[Dict[str, Any]]:

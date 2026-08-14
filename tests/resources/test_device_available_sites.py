@@ -7,8 +7,16 @@ import pytest
 from unilabos.registry.ast_registry_scanner import _parse_file
 from unilabos.registry.decorators import device, get_device_meta
 from unilabos.devices.virtual.workbench import VirtualWorkbench
-from unilabos.resources.device_site_adapter import apply_device_available_sites
-from unilabos.resources.resource_tracker import ResourceDict, ResourceDictInstance
+from unilabos.resources.device_site_adapter import (
+    apply_device_available_sites,
+    prepare_devices_for_report,
+)
+from unilabos.resources.resource_tracker import (
+    ResourceDict,
+    ResourceDictInstance,
+    ResourceTreeInstance,
+    ResourceTreeSet,
+)
 from unilabos.resources.site_definition import normalize_available_sites
 
 
@@ -130,6 +138,9 @@ def test_device_site_adapter_generates_identity_once_and_preserves_occupancy():
     )
     resource = device_config.res_content
     assert resource.template_name == "available_sites_test_device"
+    assert resource.sites_initialized is True
+    assert resource.available_sites is not None
+    assert resource.available_sites[0].label == "A1"
     assert resource.sites is not None
     assert len(resource.sites) == 1
     site_uuid = resource.sites[0].uuid
@@ -168,6 +179,48 @@ def test_device_site_adapter_upgrades_generic_device_template_name():
     site = device_config.res_content.sites[0]
     assert site.uuid == original_uuid
     assert site.template_name == "available_sites_test_device"
+
+
+def test_device_report_prepares_position_template_and_sites_once():
+    device_config = _device_resource(
+        pose={"position": {"x": 4, "y": 5, "z": 6}},
+    )
+    resources = ResourceTreeSet([ResourceTreeInstance(device_config)])
+    registry = {
+        "available_sites_test_device": {
+            "available_sites": AVAILABLE_SITES,
+        }
+    }
+
+    assert prepare_devices_for_report(resources, registry) == 1
+    resource = device_config.res_content
+    assert resource.position.model_dump() == {"x": 4.0, "y": 5.0, "z": 6.0}
+    assert resource.template_name == "available_sites_test_device"
+    assert resource.sites is not None
+    first_site_uuid = resource.sites[0].uuid
+
+    assert prepare_devices_for_report(resources, registry) == 1
+    assert device_config.res_content.sites is not None
+    assert device_config.res_content.sites[0].uuid == first_site_uuid
+    startup_json = resources.dump()[0][0]
+    assert startup_json["sites_initialized"] is True
+    assert startup_json["available_sites"][0]["label"] == "A1"
+    assert startup_json["sites"][0]["material_uuid"] == resource.uuid
+
+
+def test_device_report_prepares_template_without_sites():
+    device_config = _device_resource()
+    resources = ResourceTreeSet([ResourceTreeInstance(device_config)])
+
+    prepare_devices_for_report(
+        resources,
+        {"available_sites_test_device": {"available_sites": []}},
+    )
+
+    assert device_config.res_content.template_name == "available_sites_test_device"
+    assert device_config.res_content.available_sites == []
+    assert device_config.res_content.sites is None
+    assert device_config.res_content.sites_initialized is True
 
 
 def test_device_site_adapter_rejects_fixed_definition_changes():

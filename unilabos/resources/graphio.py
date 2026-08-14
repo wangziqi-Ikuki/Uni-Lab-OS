@@ -13,7 +13,7 @@ from unilabos_msgs.msg import Resource
 from unilabos.config.config import BasicConfig
 from unilabos.resources.bioyond.state import get_bioyond_state
 from unilabos.resources.container import RegularContainer
-from unilabos.resources.extra_keys import EXTRA_TEMPLATE_NAME, EXTRA_UPDATE_RESOURCE_SITE
+from unilabos.resources.extra_keys import EXTRA_RESOURCE_CLASS, EXTRA_UPDATE_RESOURCE_SITE
 from unilabos.resources.itemized_carrier import ItemizedCarrier, BottleCarrier
 from unilabos.resources.resource_state import (
     load_all_state_with_unilabos,
@@ -664,7 +664,7 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
             raise ValueError(f"资源 {resource['name']} 的 extra 必须是对象")
         template_name = str(
             resource.get("template_name")
-            or resource_extra.get(EXTRA_TEMPLATE_NAME)
+            or resource_extra.get(EXTRA_RESOURCE_CLASS)
             or config_template_name
             or (config_model if isinstance(config_model, str) else None)
             or config.get("type")

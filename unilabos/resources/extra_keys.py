@@ -8,7 +8,7 @@ from typing import Final
 
 
 __all__ = (
-    "EXTRA_TEMPLATE_NAME",
+    "EXTRA_RESOURCE_CLASS",
     "FRONTEND_POSE_EXTRA",
     "EXTRA_SAMPLE_UUID",
     "EXTRA_UNILABOS_SAMPLE_UUID",
@@ -18,7 +18,7 @@ __all__ = (
 )
 
 
-EXTRA_TEMPLATE_NAME: Final[str] = "unilabos_template_name"
+EXTRA_RESOURCE_CLASS: Final[str] = "unilabos_resource_class"
 FRONTEND_POSE_EXTRA: Final[str] = "unilabos_frontend_pose_extra"
 EXTRA_SAMPLE_UUID: Final[str] = "sample_uuid"
 EXTRA_UNILABOS_SAMPLE_UUID: Final[str] = "unilabos_sample_uuid"
@@ -28,7 +28,7 @@ EXTRA_UPDATE_RESOURCE_SITE: Final[str] = "update_resource_site"
 
 UNILABOS_EXTRA_SYSTEM_KEYS: Final[frozenset[str]] = frozenset(
     {
-        EXTRA_TEMPLATE_NAME,
+        EXTRA_RESOURCE_CLASS,
         FRONTEND_POSE_EXTRA,
         EXTRA_SAMPLE_UUID,
         EXTRA_UNILABOS_SAMPLE_UUID,

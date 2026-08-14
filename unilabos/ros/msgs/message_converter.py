@@ -179,10 +179,18 @@ def obtain_config_with_root_fields(x: dict):
         if config.get("template_name") not in (None, x["template_name"]):
             raise ValueError("根字段 template_name 与 config.template_name 冲突")
         config["template_name"] = x["template_name"]
+    if x.get("available_sites") is not None:
+        if config.get("available_sites") is not None and config["available_sites"] != x["available_sites"]:
+            raise ValueError("根字段 available_sites 与 config.available_sites 冲突")
+        config["available_sites"] = x["available_sites"]
     if x.get("sites") is not None:
         if config.get("sites") is not None and config["sites"] != x["sites"]:
             raise ValueError("根字段 sites 与 config.sites 冲突")
         config["sites"] = x["sites"]
+    if "sites_initialized" in x:
+        if config.get("sites_initialized") is not None and config["sites_initialized"] != x["sites_initialized"]:
+            raise ValueError("根字段 sites_initialized 与 config.sites_initialized 冲突")
+        config["sites_initialized"] = x["sites_initialized"]
     return config
 
 

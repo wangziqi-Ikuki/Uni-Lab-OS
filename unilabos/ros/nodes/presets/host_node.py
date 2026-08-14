@@ -39,6 +39,7 @@ from unilabos.registry.placeholder_type import (
 )
 from unilabos.registry.registry import lab_registry
 from unilabos.resources.container import RegularContainer
+from unilabos.resources.device_site_adapter import prepare_devices_for_report
 from unilabos.resources.graphio import initialize_resource
 from unilabos.resources.liquids import apply_substances
 from unilabos.resources.registry import add_schema
@@ -54,6 +55,8 @@ from unilabos.resources.resource_tracker import (
     PLR_CONFIG_ROOT_KEYS,
     TRACKER_STATE_KEYS,
     merge_resource_sites,
+    prepare_resource_creation_payloads,
+    prepare_resource_tree_for_creation,
 )
 from unilabos.ros.initialize_device import initialize_device_from_dict
 from unilabos.ros.msgs.message_converter import (
@@ -229,6 +232,10 @@ class HostNode(BaseROS2DeviceNode):
         # 设置单例实例
         self.__class__._instance = self
 
+        # 设备/物料身份、位置和 Site 必须在首次上报前创建，不能等驱动初始化。
+        prepare_devices_for_report(devices_config)
+        prepare_resource_tree_for_creation(resources_config)
+
         # 初始化配置
         self.server_latest_timestamp = 0.0  #
         self.devices_config = devices_config
@@ -262,6 +269,7 @@ class HostNode(BaseROS2DeviceNode):
         # 创建 host_node 的 ResourceTree
         host_node_instance = ResourceDictInstance.get_resource_instance_from_dict(host_node_dict)
         host_node_tree = ResourceTreeInstance(host_node_instance)
+        prepare_devices_for_report(ResourceTreeSet([host_node_tree]))
         resources_config.trees.insert(0, host_node_tree)
         try:
             for bridge in self.bridges:
@@ -1458,14 +1466,8 @@ class HostNode(BaseROS2DeviceNode):
         resources = [convert_from_ros_msg(resource) for resource in request.resources]
         self.lab_logger().info(f"[Host Node-Resource] Add request received: {len(resources)} resources")
 
-        # 在产生后端写入前完成根字段迁移和双向校验，避免远端成功后本地图更新失败。
-        normalized_inputs = copy.deepcopy(resources)
-        for resource in normalized_inputs:
-            if not resource.get("uuid"):
-                message_uuid = (resource.get("data") or {}).get("unilabos_uuid")
-                if message_uuid:
-                    resource["uuid"] = message_uuid
-        normalized_tree = ResourceTreeSet.from_raw_dict_list(normalized_inputs)
+        # 创建期先生成位置和 Site 实例，再把同一份规范快照写入后端与本地图。
+        normalized_tree, prepared_resources = prepare_resource_creation_payloads(resources)
         normalized_resources = [
             node.res_content.model_dump(by_alias=True) for node in normalized_tree.all_nodes
         ]
@@ -1474,7 +1476,7 @@ class HostNode(BaseROS2DeviceNode):
         if len(self.bridges) > 0:  # 边的提交待定
             from unilabos.app.web.client import HTTPClient, http_client
 
-            r = http_client.resource_add(add_schema(resources))
+            r = http_client.resource_add(add_schema(prepared_resources))
             success = bool(r)
 
         response.success = success

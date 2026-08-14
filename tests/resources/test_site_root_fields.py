@@ -7,15 +7,18 @@ import pytest
 from pydantic import ValidationError
 from pylabrobot.resources import Carrier, Coordinate, Resource, ResourceHolder
 
-from unilabos.resources.extra_keys import EXTRA_SITES, EXTRA_TEMPLATE_NAME
+from unilabos.resources.extra_keys import EXTRA_RESOURCE_CLASS, EXTRA_SITES
 from unilabos.resources.itemized_carrier import ItemizedCarrier
 from unilabos.resources.resource_tracker import (
+    DeviceNodeResourceTracker,
     ResourceDict,
     ResourceSite,
     ResourceTreeSet,
     apply_plr_site_metadata,
     extract_plr_sites,
     merge_resource_sites,
+    prepare_resource_creation_payloads,
+    prepare_resource_tree_for_creation,
     set_plr_template_name,
     sites_for_plr_deserialization,
 )
@@ -35,6 +38,167 @@ def _resource_payload(**overrides):
     }
     payload.update(overrides)
     return payload
+
+
+def test_material_creation_prepares_position_and_site_identity_before_write():
+    template_site = {
+        "index": "A1",
+        "label": "A1",
+        "position_x": 10,
+        "position_y": 20,
+        "position_z": 30,
+    }
+    raw = _resource_payload(
+        uuid="",
+        pose={"position": {"x": 4, "y": 5, "z": 6}},
+        position=None,
+        sites=[template_site],
+        children=[],
+    )
+
+    _, prepared = prepare_resource_creation_payloads([raw])
+    created = prepared[0]
+    assert created["position"] == {"x": 4.0, "y": 5.0, "z": 6.0}
+    assert created["pose"]["position"] == created["position"]
+    assert created["sites"][0]["material_uuid"] == created["uuid"]
+    assert created["sites_initialized"] is True
+    site_uuid = created["sites"][0]["uuid"]
+
+    _, prepared_again = prepare_resource_creation_payloads(prepared)
+    assert prepared_again[0]["uuid"] == created["uuid"]
+    assert prepared_again[0]["sites"][0]["uuid"] == site_uuid
+
+
+def test_material_creation_instantiates_available_site_definitions():
+    raw = _resource_payload(
+        uuid="",
+        template_name="StrictCarrier",
+        available_sites=[{"index": "A1", "label": "A1", "content_type": ["tube"]}],
+        children=[],
+    )
+
+    tree, prepared = prepare_resource_creation_payloads([raw])
+
+    resource = tree.root_nodes[0].res_content
+    assert resource.uuid
+    assert resource.sites_initialized is True
+    assert resource.available_sites is not None
+    assert resource.available_sites[0].label == "A1"
+    assert resource.sites is not None
+    assert resource.sites[0].material_uuid == resource.uuid
+    assert prepared[0]["sites"][0]["uuid"] == resource.sites[0].uuid
+
+
+def test_startup_material_tree_is_prepared_before_first_report():
+    tree = ResourceTreeSet.from_raw_dict_list(
+        [
+            _resource_payload(
+                available_sites=[{"index": 0, "label": "slot-0"}],
+            )
+        ]
+    )
+
+    assert prepare_resource_tree_for_creation(tree) == 1
+
+    startup_resource = tree.dump()[0][0]
+    assert startup_resource["sites_initialized"] is True
+    assert startup_resource["available_sites"][0]["label"] == "slot-0"
+    assert startup_resource["sites"][0]["material_uuid"] == startup_resource["uuid"]
+
+
+def test_resource_uuid_replacement_updates_tree_and_site_references_atomically():
+    owner_uuid = str(uuid4())
+    occupant_uuid = str(uuid4())
+    site_uuid = str(uuid4())
+    tree = ResourceTreeSet.from_raw_dict_list(
+        [
+            _resource_payload(
+                uuid=owner_uuid,
+                template_name="StrictCarrier",
+                sites_initialized=True,
+                sites=[
+                    {
+                        "schema_version": 1,
+                        "uuid": site_uuid,
+                        "template_name": "StrictCarrier",
+                        "material_uuid": owner_uuid,
+                        "index": "A1",
+                        "label": "A1",
+                        "occupied_material_uuid": occupant_uuid,
+                    }
+                ],
+            ),
+            _resource_payload(
+                id="tube-1",
+                uuid=occupant_uuid,
+                name="tube-1",
+                type="tube",
+                config={"type": "Tube"},
+                parent_uuid=owner_uuid,
+            ),
+        ]
+    )
+    cloud_owner_uuid = str(uuid4())
+    cloud_occupant_uuid = str(uuid4())
+
+    assert tree.replace_resource_uuids(
+        {owner_uuid: cloud_owner_uuid, occupant_uuid: cloud_occupant_uuid}
+    ) == 2
+
+    owner = tree.find_by_uuid(cloud_owner_uuid)
+    occupant = tree.find_by_uuid(cloud_occupant_uuid)
+    assert owner is not None and occupant is not None
+    assert occupant.res_content.parent_uuid == cloud_owner_uuid
+    assert occupant.res_content.parent is owner.res_content
+    assert owner.res_content.sites is not None
+    site = owner.res_content.sites[0]
+    assert site.uuid == site_uuid
+    assert site.material_uuid == cloud_owner_uuid
+    assert site.occupied_material_uuid == cloud_occupant_uuid
+
+    before = tree.dump()
+    with pytest.raises(ValueError, match="重复资源 UUID"):
+        tree.replace_resource_uuids({cloud_owner_uuid: cloud_occupant_uuid})
+    assert tree.dump() == before
+
+
+def test_plr_runtime_uuid_replacement_updates_site_sidecar_references():
+    owner_uuid = str(uuid4())
+    occupant_uuid = str(uuid4())
+    cloud_owner_uuid = str(uuid4())
+    cloud_occupant_uuid = str(uuid4())
+    site_payload = {
+        "material_uuid": owner_uuid,
+        "occupied_material_uuid": occupant_uuid,
+    }
+    resource = {
+        "uuid": owner_uuid,
+        "sites": [deepcopy(site_payload)],
+        "extra": {EXTRA_SITES: {"A1": deepcopy(site_payload)}},
+        "children": [
+            {
+                "uuid": occupant_uuid,
+                "parent_uuid": owner_uuid,
+                "extra": {},
+                "children": [],
+            }
+        ],
+    }
+
+    tracker = DeviceNodeResourceTracker()
+    assert tracker.loop_update_uuid(
+        resource,
+        {owner_uuid: cloud_owner_uuid, occupant_uuid: cloud_occupant_uuid},
+    ) == 2
+
+    assert resource["uuid"] == cloud_owner_uuid
+    assert resource["children"][0]["uuid"] == cloud_occupant_uuid
+    assert resource["children"][0]["parent_uuid"] == cloud_owner_uuid
+    assert resource["sites"][0] == {
+        "material_uuid": cloud_owner_uuid,
+        "occupied_material_uuid": cloud_occupant_uuid,
+    }
+    assert resource["extra"][EXTRA_SITES]["A1"] == resource["sites"][0]
 
 
 def test_legacy_site_is_promoted_to_flat_root_fields():
@@ -185,7 +349,7 @@ def test_itemized_carrier_uses_native_sites_and_injected_extra_metadata():
     )
     carrier.unilabos_uuid = str(uuid4())
     set_plr_template_name(carrier, "StrictCarrier")
-    assert carrier.unilabos_extra[EXTRA_TEMPLATE_NAME] == "StrictCarrier"
+    assert carrier.unilabos_extra[EXTRA_RESOURCE_CLASS] == "StrictCarrier"
     native = carrier.serialize()
     assert set(native["sites"][0]) == {
         "label",

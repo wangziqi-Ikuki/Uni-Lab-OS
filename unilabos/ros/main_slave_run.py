@@ -12,7 +12,12 @@ from unilabos_msgs.srv._serial_command import SerialCommand_Response
 
 from unilabos.app.register import register_devices_and_resources
 from unilabos.ros.nodes.presets.resource_mesh_manager import ResourceMeshManager
-from unilabos.resources.resource_tracker import DeviceNodeResourceTracker, ResourceTreeSet
+from unilabos.resources.device_site_adapter import prepare_devices_for_report
+from unilabos.resources.resource_tracker import (
+    DeviceNodeResourceTracker,
+    ResourceTreeSet,
+    prepare_resource_tree_for_creation,
+)
 from unilabos.devices.ros_dev.liquid_handler_joint_publisher import LiquidHandlerJointPublisher
 from unilabos_msgs.srv import SerialCommand  # type: ignore
 from rclpy.executors import MultiThreadedExecutor
@@ -160,7 +165,11 @@ def slave(
     n = Node(f"slaveMachine_{BasicConfig.machine_name}", parameter_overrides=[])
     executor.add_node(n)
 
-    # 3. 向 Host 报送节点信息和物料，获取 UUID 映射
+    # 3. 设备首次上报前完成位置快照和 Site 实例预备。
+    prepare_devices_for_report(devices_config)
+    prepare_resource_tree_for_creation(resources_config)
+
+    # 3.1 向 Host 报送节点信息和物料，获取 UUID 映射
     uuid_mapping = {}
     if not BasicConfig.slave_no_host:
         # 3.1 报送节点信息
@@ -206,17 +215,11 @@ def slave(
             uuid_mapping = json.loads(tree_response.response)
             logger.info(f"Slave resource tree added. UUID mapping: {len(uuid_mapping)} nodes")
 
-            # 3.3 使用 UUID 映射更新 resources_config 的 UUID（参考 client.py 逻辑）
-            old_uuids = {node.res_content.uuid: node for node in resources_config.all_nodes}
-            for old_uuid, node in old_uuids.items():
-                if old_uuid in uuid_mapping:
-                    new_uuid = uuid_mapping[old_uuid]
-                    node.res_content.uuid = new_uuid
-                    # 更新所有子节点的 parent_uuid
-                    for child in node.children:
-                        child.res_content.parent_uuid = new_uuid
-                else:
-                    logger.warning(f"资源UUID未更新: {old_uuid}")
+            # 3.3 原子替换资源 UUID，并同步 parent/Site owner/Site occupant 引用。
+            old_uuids = set(resources_config.all_nodes_uuid)
+            resources_config.replace_resource_uuids(uuid_mapping)
+            for old_uuid in old_uuids - set(uuid_mapping):
+                logger.warning(f"资源UUID未更新: {old_uuid}")
         else:
             logger.info("No resources to add.")
 

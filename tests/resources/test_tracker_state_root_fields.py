@@ -6,7 +6,7 @@ from pylabrobot.resources import Coordinate, Rotation
 from pylabrobot import serializer as plr_serializer
 
 from unilabos.resources.container import RegularContainer
-from unilabos.resources.extra_keys import EXTRA_TEMPLATE_NAME
+from unilabos.resources.extra_keys import EXTRA_RESOURCE_CLASS
 from unilabos.resources.resource_tracker import (
     RESOURCE_ROOT_FIELDS,
     TRACKER_STATE_KEYS,
@@ -38,15 +38,15 @@ def test_tracker_state_is_promoted_from_data_to_root():
             data={
                 "thing": "beaker_volume_tracker",
                 "max_volume": 100.0,
-                "liquids": [["water", 30.0]],
-                "liquid_history": [["water", 30.0]],
+                "liquids": [["water", 30.0, "ul"]],
+                "liquid_history": [["water", 30.0, "ul"]],
                 "unknown_counter": 0,
             }
         )
     )
 
-    assert resource.liquids == [["water", 30.0]]
-    assert resource.liquid_history == [["water", 30.0]]
+    assert resource.liquids == [("water", 30.0, "ul")]
+    assert resource.liquid_history == [("water", 30.0, "ul")]
     assert resource.unknown_counter == 0
     assert resource.data == {"thing": "beaker_volume_tracker", "max_volume": 100.0}
     assert set(TRACKER_STATE_KEYS) <= set(RESOURCE_ROOT_FIELDS)
@@ -57,8 +57,8 @@ def test_root_tracker_state_wins_and_roundtrips_to_plr_shape():
         _resource_payload(
             data={
                 "max_volume": 100.0,
-                "liquids": [["stale", 1.0]],
-                "liquid_history": [["stale", 1.0]],
+                "liquids": [["stale", 1.0, "ul"]],
+                "liquid_history": [["stale", 1.0, "ul"]],
                 "unknown_counter": 9,
             },
             liquids=[],
@@ -104,18 +104,26 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     container.tracker.add_liquid("water", 50.0)
     container.tracker.add_liquid(None, 10.0)
     container.tracker.remove_liquid(20.0)
-    container.unilabos_extra = {EXTRA_TEMPLATE_NAME: "BeakerTemplate"}
+    container.unilabos_extra = {EXTRA_RESOURCE_CLASS: "BeakerTemplate"}
 
     tree = ResourceTreeSet.from_plr_resources([container], known_newly_created=True)
     root = tree.root_nodes[0].res_content
     original_state = container.serialize_state()
 
-    assert root.liquids == original_state["liquids"]
-    assert root.liquid_history == original_state["liquid_history"]
+    expected_liquids = [
+        (item[0], item[1], item[2] if len(item) >= 3 else "ul")
+        for item in original_state["liquids"]
+    ]
+    expected_history = [
+        (item[0], item[1], item[2] if len(item) >= 3 else "ul")
+        for item in original_state["liquid_history"]
+    ]
+    assert root.liquids == expected_liquids
+    assert root.liquid_history == expected_history
     assert root.unknown_counter == original_state["unknown_counter"]
     assert all(state_key not in root.data for state_key in TRACKER_STATE_KEYS)
     assert root.template_name == "BeakerTemplate"
-    assert EXTRA_TEMPLATE_NAME not in root.extra
+    assert EXTRA_RESOURCE_CLASS not in root.extra
 
     monkeypatch.setattr("unilabos.resources.resource_tracker.register", lambda: None)
     original_deserialize = plr_serializer.deserialize
@@ -130,4 +138,4 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     monkeypatch.setattr(plr_serializer, "deserialize", deserialize_geometry_without_backend_scan)
     restored = tree.to_plr_resources(skip_devices=False)[0]
     assert restored.serialize_state() == original_state
-    assert restored.unilabos_extra[EXTRA_TEMPLATE_NAME] == "BeakerTemplate"
+    assert restored.unilabos_extra[EXTRA_RESOURCE_CLASS] == "BeakerTemplate"

@@ -9,7 +9,7 @@ from unilabos.resources.resource_state import (
     load_all_state_with_unilabos,
     serialize_all_state_with_unilabos,
 )
-from unilabos.resources.extra_keys import EXTRA_TEMPLATE_NAME
+from unilabos.resources.extra_keys import EXTRA_RESOURCE_CLASS
 from unilabos.resources.resource_tracker import ResourceDict, ResourceTreeSet
 from unilabos.resources.state_keys import (
     LEGACY_EXTRA_BIOYOND_MATERIAL_ID,
@@ -101,14 +101,14 @@ def test_template_name_extra_is_promoted_to_root():
         _resource_payload(
             **{
                 "class": "IndependentMaterialClass",
-                "extra": {EXTRA_TEMPLATE_NAME: "TubeTemplate"},
+                "extra": {EXTRA_RESOURCE_CLASS: "TubeTemplate"},
             }
         )
     )
 
     assert resource.template_name == "TubeTemplate"
     assert resource.klass == "IndependentMaterialClass"
-    assert EXTRA_TEMPLATE_NAME not in resource.extra
+    assert EXTRA_RESOURCE_CLASS not in resource.extra
 
 
 def test_root_class_is_not_used_as_template_name():
@@ -124,6 +124,6 @@ def test_template_name_rejects_conflicting_extra():
         ResourceDict.model_validate(
             _resource_payload(
                 template_name="CanonicalTemplate",
-                extra={EXTRA_TEMPLATE_NAME: "LegacyTemplate"},
+                extra={EXTRA_RESOURCE_CLASS: "LegacyTemplate"},
             )
         )
