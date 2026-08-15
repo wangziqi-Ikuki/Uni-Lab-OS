@@ -167,6 +167,8 @@ _msg_converter: Dict[Type, Any] = {
 def obtain_config_with_root_fields(x: dict):
     """把 ROS Resource 尚未定义的根字段无损暂存到 config。"""
 
+    from unilabos.resources.site_definition import normalize_available_sites
+
     config = dict(x.get("config") or {})
     barcode = x.get("barcode", "")
     if barcode and not isinstance(barcode, dict) and "barcode" not in config:
@@ -180,13 +182,31 @@ def obtain_config_with_root_fields(x: dict):
             raise ValueError("根字段 template_name 与 config.template_name 冲突")
         config["template_name"] = x["template_name"]
     if x.get("available_sites") is not None:
-        if config.get("available_sites") is not None and config["available_sites"] != x["available_sites"]:
+        root_available_sites = normalize_available_sites(x["available_sites"])
+        config_available_sites = (
+            normalize_available_sites(config["available_sites"])
+            if config.get("available_sites") is not None
+            else None
+        )
+        if config_available_sites is not None and config_available_sites != root_available_sites:
             raise ValueError("根字段 available_sites 与 config.available_sites 冲突")
-        config["available_sites"] = x["available_sites"]
+        config["available_sites"] = root_available_sites
     if x.get("sites") is not None:
-        if config.get("sites") is not None and config["sites"] != x["sites"]:
+        root_sites = [
+            site.model_dump() if isinstance(site, BaseModel) else site
+            for site in x["sites"]
+        ]
+        config_sites = config.get("sites")
+        if config_sites is not None:
+            config_sites = [
+                site.model_dump() if isinstance(site, BaseModel) else site
+                for site in config_sites
+            ]
+        if config_sites is not None and config_sites != root_sites:
             raise ValueError("根字段 sites 与 config.sites 冲突")
-        config["sites"] = x["sites"]
+        config["sites"] = root_sites
+        if "sites_initialized" not in x:
+            config.setdefault("sites_initialized", bool(root_sites))
     if "sites_initialized" in x:
         if config.get("sites_initialized") is not None and config["sites_initialized"] != x["sites_initialized"]:
             raise ValueError("根字段 sites_initialized 与 config.sites_initialized 冲突")

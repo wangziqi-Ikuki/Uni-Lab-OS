@@ -448,6 +448,29 @@ class ResourceDict(BaseModel):
             raise ValueError("根字段 data 必须是对象")
         if not isinstance(extra, dict):
             raise ValueError("根字段 extra 必须是对象")
+
+        # ROS Resource 尚无独立 UUID 字段，消息转换层暂存在 data.unilabos_uuid。
+        # 反序列化后只保留规范根字段；两边同时存在时必须双向核对，避免为同一
+        # 资源静默生成两套身份。没有任何上游 UUID 时生成一个本地身份，后续可
+        # 通过 replace_resource_uuids 原子替换成云端 UUID。
+        transport_uuid = data.pop("unilabos_uuid", None)
+        root_uuid = content.get("uuid")
+        normalized_root_uuid = str(root_uuid).strip() if root_uuid is not None else ""
+        normalized_transport_uuid = (
+            str(transport_uuid).strip() if transport_uuid is not None else ""
+        )
+        if (
+            normalized_root_uuid
+            and normalized_transport_uuid
+            and normalized_root_uuid != normalized_transport_uuid
+        ):
+            raise ValueError("根字段 uuid 与 data.unilabos_uuid 冲突")
+        content["uuid"] = (
+            normalized_root_uuid
+            or normalized_transport_uuid
+            or str(uuid.uuid4())
+        )
+
         extra_template_name = extra.pop(EXTRA_RESOURCE_CLASS, None)
         migrate_bioyond_extra_to_data(data, extra)
         for state_key in TRACKER_STATE_KEYS:
@@ -487,14 +510,26 @@ class ResourceDict(BaseModel):
 
         config_available_sites = config.pop("available_sites", None)
         root_available_sites = content.get("available_sites")
+        normalized_root_available_sites = (
+            normalize_available_sites(root_available_sites)
+            if root_available_sites is not None
+            else None
+        )
+        normalized_config_available_sites = (
+            normalize_available_sites(config_available_sites)
+            if config_available_sites is not None
+            else None
+        )
         if (
-            root_available_sites is not None
-            and config_available_sites is not None
-            and root_available_sites != config_available_sites
+            normalized_root_available_sites is not None
+            and normalized_config_available_sites is not None
+            and normalized_root_available_sites != normalized_config_available_sites
         ):
             raise ValueError("根字段 available_sites 与 config.available_sites 冲突")
-        if root_available_sites is None and config_available_sites is not None:
-            content["available_sites"] = config_available_sites
+        if normalized_root_available_sites is not None:
+            content["available_sites"] = normalized_root_available_sites
+        elif normalized_config_available_sites is not None:
+            content["available_sites"] = normalized_config_available_sites
 
         config_sites = config.pop("sites", None)
         if content.get("sites") is not None and config_sites is not None and content["sites"] != config_sites:
@@ -508,6 +543,11 @@ class ResourceDict(BaseModel):
                 raise ValueError("根字段 sites_initialized 与 config.sites_initialized 冲突")
         elif config_sites_initialized is not None:
             content["sites_initialized"] = config_sites_initialized
+
+        # 旧快照没有 sites_initialized。只要已经持久化了 Site 实例身份，就说明
+        # 初始化已经完成；即使旧写入方留下 false，也以可验证的 Site 快照为准。
+        if content.get("sites"):
+            content["sites_initialized"] = True
 
         pose = content.get("pose")
         if not isinstance(pose, dict):
@@ -561,39 +601,52 @@ class ResourceDict(BaseModel):
 
     @model_validator(mode="after")
     def _validate_site_ownership(self) -> "ResourceDict":
-        if not self.sites:
-            return self
-        seen_uuids: set[str] = set()
-        seen_indexes: set[tuple[str, Union[int, str]]] = set()
-        seen_labels: set[str] = set()
-        seen_occupants: set[str] = set()
-        for site in self.sites:
-            if site.material_uuid != self.uuid:
-                raise ValueError(
-                    f"Site {site.uuid} 的 material_uuid={site.material_uuid} 与所属物料 {self.uuid} 不一致"
-                )
-            if site.template_name != self.template_name:
-                raise ValueError(
-                    f"Site {site.uuid} 的 template_name={site.template_name} "
-                    f"与所属物料模板 {self.template_name} 不一致"
-                )
-            if site.uuid in seen_uuids:
-                raise ValueError(f"物料 {self.uuid} 下存在重复 Site UUID: {site.uuid}")
-            index_key = (type(site.index).__name__, site.index)
-            if index_key in seen_indexes:
-                raise ValueError(f"物料 {self.uuid} 下存在重复 Site index: {site.index}")
-            label_key = site.label.casefold()
-            if label_key in seen_labels:
-                raise ValueError(f"物料 {self.uuid} 下存在重复 Site label: {site.label}")
-            if site.occupied_material_uuid:
-                if site.occupied_material_uuid in seen_occupants:
+        if self.sites:
+            seen_uuids: set[str] = set()
+            seen_indexes: set[tuple[str, Union[int, str]]] = set()
+            seen_labels: set[str] = set()
+            seen_occupants: set[str] = set()
+            for site in self.sites:
+                if site.material_uuid != self.uuid:
                     raise ValueError(
-                        f"物料 {site.occupied_material_uuid} 同时占用了 {self.uuid} 下多个 Site"
+                        f"Site {site.uuid} 的 material_uuid={site.material_uuid} 与所属物料 {self.uuid} 不一致"
                     )
-                seen_occupants.add(site.occupied_material_uuid)
-            seen_uuids.add(site.uuid)
-            seen_indexes.add(index_key)
-            seen_labels.add(label_key)
+                if site.template_name != self.template_name:
+                    raise ValueError(
+                        f"Site {site.uuid} 的 template_name={site.template_name} "
+                        f"与所属物料模板 {self.template_name} 不一致"
+                    )
+                if site.uuid in seen_uuids:
+                    raise ValueError(f"物料 {self.uuid} 下存在重复 Site UUID: {site.uuid}")
+                index_key = (type(site.index).__name__, site.index)
+                if index_key in seen_indexes:
+                    raise ValueError(f"物料 {self.uuid} 下存在重复 Site index: {site.index}")
+                label_key = site.label.casefold()
+                if label_key in seen_labels:
+                    raise ValueError(f"物料 {self.uuid} 下存在重复 Site label: {site.label}")
+                if site.occupied_material_uuid:
+                    if site.occupied_material_uuid in seen_occupants:
+                        raise ValueError(
+                            f"物料 {site.occupied_material_uuid} 同时占用了 {self.uuid} 下多个 Site"
+                        )
+                    seen_occupants.add(site.occupied_material_uuid)
+                seen_uuids.add(site.uuid)
+                seen_indexes.add(index_key)
+                seen_labels.add(label_key)
+
+        if self.available_sites and self.sites_initialized:
+            if not self.sites:
+                raise ValueError(
+                    f"资源 {self.uuid} 已标记 sites_initialized，但缺少 available_sites 对应的实例 Site"
+                )
+            # 不在通用模型校验中生成或改写 Site，只验证模板固定规格与已经
+            # 持久化的实例快照完全对应。占用关系和 Site UUID 会被保留。
+            sync_available_sites(
+                self.available_sites,
+                owner_uuid=self.uuid,
+                template_name=self.template_name,
+                current_sites=self.sites,
+            )
         return self
 
     @field_serializer("parent_uuid")
@@ -1051,28 +1104,27 @@ def merge_resource_sites(
     current_sites: Optional[List[Dict[str, Any]]],
     incoming_sites: Optional[List[Dict[str, Any]]],
 ) -> Optional[List[Dict[str, Any]]]:
-    """按 Site UUID 合并完整快照；缺失 Site 不代表删除。
+    """按 Site UUID 合并运行态快照；缺失 Site 不代表删除。
 
-    UUID 相同的 Site 会刷新规范字段，``meta_data`` 做递归合并；UUID 不同但
-    label/index 相同视为身份冲突，防止较旧或不完整快照覆盖现有 Site。
+    Site 完成初始化后，除 ``occupied_material_uuid`` 外的字段均为固定定义。
+    UUID 不同但 label/index 相同，或同一 UUID 的固定字段发生变化，都视为
+    身份/模板冲突，防止运行态上报覆盖已经持久化的 Site 规格。
     """
 
     if incoming_sites is None:
         return copy.deepcopy(current_sites)
     if current_sites is None:
-        return copy.deepcopy(incoming_sites)
+        return [
+            (
+                site.model_dump()
+                if isinstance(site, ResourceSite)
+                else ResourceSite.model_validate(site).model_dump()
+            )
+            for site in incoming_sites
+        ]
 
     def as_payload(site: Union[ResourceSite, Dict[str, Any]]) -> Dict[str, Any]:
         return site.model_dump() if isinstance(site, ResourceSite) else copy.deepcopy(site)
-
-    def merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-        result = copy.deepcopy(base)
-        for key, value in override.items():
-            if isinstance(result.get(key), dict) and isinstance(value, dict):
-                result[key] = merge_dict(result[key], value)
-            else:
-                result[key] = copy.deepcopy(value)
-        return result
 
     result = [as_payload(site) for site in current_sites]
     uuid_to_index = {str(site.get("uuid")): index for index, site in enumerate(result) if site.get("uuid")}
@@ -1101,7 +1153,8 @@ def merge_resource_sites(
                         f"Site 身份冲突: label/index 已存在但 UUID 从 {collision.get('uuid')} 变为 {incoming_uuid}"
                     )
             if existing_index is None:
-                result.append(incoming)
+                canonical_incoming = ResourceSite.model_validate(incoming).model_dump()
+                result.append(canonical_incoming)
                 uuid_to_index[incoming_uuid] = len(result) - 1
                 continue
 
@@ -1118,19 +1171,22 @@ def merge_resource_sites(
                 context={"material_uuid_by_name": occupied_lookup},
             ).model_dump()
             result[existing_index] = existing
-        for immutable_key in ("uuid", "material_uuid", "template_name"):
-            if not existing.get(immutable_key):
-                existing[immutable_key] = incoming.get(immutable_key)
-            elif existing.get(immutable_key) != incoming.get(immutable_key):
+        canonical_existing = ResourceSite.model_validate(existing).model_dump()
+        canonical_incoming = ResourceSite.model_validate(
+            {**canonical_existing, **incoming}
+        ).model_dump()
+        for immutable_key in ResourceSite.model_fields:
+            if immutable_key == "occupied_material_uuid":
+                continue
+            if canonical_existing[immutable_key] != canonical_incoming[immutable_key]:
                 raise ValueError(
                     f"Site {incoming_uuid} 的不可变字段 {immutable_key} 冲突: "
-                    f"{existing.get(immutable_key)!r} != {incoming.get(immutable_key)!r}"
+                    f"{canonical_existing[immutable_key]!r} != {canonical_incoming[immutable_key]!r}"
                 )
-        existing_metadata = existing.get("meta_data") or {}
-        incoming_metadata = incoming.get("meta_data") or {}
-        merged = {**existing, **incoming}
-        merged["meta_data"] = merge_dict(existing_metadata, incoming_metadata)
-        result[existing_index] = merged
+        canonical_existing["occupied_material_uuid"] = canonical_incoming[
+            "occupied_material_uuid"
+        ]
+        result[existing_index] = canonical_existing
 
     seen_occupants: Dict[str, str] = {}
     for site in result:
@@ -1169,7 +1225,8 @@ class ResourceDictInstance(object):
         if "id" not in content:
             content["id"] = content["name"]
         if not content.get("uuid"):
-            content["uuid"] = str(uuid.uuid4())
+            transport_uuid = (content.get("data") or {}).get("unilabos_uuid")
+            content["uuid"] = str(transport_uuid or uuid.uuid4())
         if "description" in content and content["description"] is None:
             # noinspection PyTypedDict
             del content["description"]
@@ -1772,7 +1829,8 @@ class ResourceTreeSet(object):
         selector_to_uuids: Dict[str, set[str]] = {}
         for node_dict in raw_list:
             if not node_dict.get("uuid"):
-                node_dict["uuid"] = str(uuid.uuid4())
+                transport_uuid = (node_dict.get("data") or {}).get("unilabos_uuid")
+                node_dict["uuid"] = str(transport_uuid or uuid.uuid4())
             for selector in (node_dict.get("name"), node_dict.get("id")):
                 if selector:
                     selector_to_uuids.setdefault(str(selector), set()).add(str(node_dict["uuid"]))
@@ -2249,7 +2307,13 @@ class DeviceNodeResourceTracker(object):
             uuid_attr = attr_name
 
         if isinstance(resource, dict):
-            return resource.get(attr_name)
+            value = resource.get(attr_name)
+            if value or attr_name != "uuid":
+                return value
+            data = resource.get("data")
+            if isinstance(data, dict):
+                return data.get("unilabos_uuid")
+            return None
         else:
             return getattr(resource, uuid_attr, None)
 
@@ -2264,6 +2328,9 @@ class DeviceNodeResourceTracker(object):
         """
         if isinstance(resource, dict):
             resource["uuid"] = new_uuid
+            data = resource.get("data")
+            if isinstance(data, dict) and "unilabos_uuid" in data:
+                data["unilabos_uuid"] = new_uuid
         else:
             setattr(resource, "unilabos_uuid", new_uuid)
 

@@ -69,7 +69,9 @@ def canonicalize_nodes_data(
     outer_host_node_id = None
     selector_to_uuids: Dict[str, set[str]] = {}
     for node in nodes:
-        node.setdefault("uuid", str(uuid.uuid4()))
+        if not node.get("uuid"):
+            transport_uuid = (node.get("data") or {}).get("unilabos_uuid")
+            node["uuid"] = str(transport_uuid or uuid.uuid4())
         for selector in (node.get("name"), node.get("id"), node.get("label")):
             if selector:
                 selector_to_uuids.setdefault(str(selector), set()).add(str(node["uuid"]))
@@ -619,7 +621,9 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
     material_name_by_uuid: Dict[str, str] = {}
 
     def prepare_identity(node: dict) -> None:
-        node.setdefault("uuid", str(uuid.uuid4()))
+        if not node.get("uuid"):
+            transport_uuid = (node.get("data") or {}).get("unilabos_uuid")
+            node["uuid"] = str(transport_uuid or uuid.uuid4())
         material_name_by_uuid[str(node["uuid"])] = str(node.get("name") or node.get("id") or node["uuid"])
         for selector in (node.get("name"), node.get("id")):
             if selector:

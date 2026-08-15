@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -172,12 +174,12 @@ def test_plr_runtime_uuid_replacement_updates_site_sidecar_references():
         "occupied_material_uuid": occupant_uuid,
     }
     resource = {
-        "uuid": owner_uuid,
+        "data": {"unilabos_uuid": owner_uuid},
         "sites": [deepcopy(site_payload)],
         "extra": {EXTRA_SITES: {"A1": deepcopy(site_payload)}},
         "children": [
             {
-                "uuid": occupant_uuid,
+                "data": {"unilabos_uuid": occupant_uuid},
                 "parent_uuid": owner_uuid,
                 "extra": {},
                 "children": [],
@@ -192,7 +194,9 @@ def test_plr_runtime_uuid_replacement_updates_site_sidecar_references():
     ) == 2
 
     assert resource["uuid"] == cloud_owner_uuid
+    assert resource["data"]["unilabos_uuid"] == cloud_owner_uuid
     assert resource["children"][0]["uuid"] == cloud_occupant_uuid
+    assert resource["children"][0]["data"]["unilabos_uuid"] == cloud_occupant_uuid
     assert resource["children"][0]["parent_uuid"] == cloud_owner_uuid
     assert resource["sites"][0] == {
         "material_uuid": cloud_owner_uuid,
@@ -241,6 +245,106 @@ def test_legacy_site_is_promoted_to_flat_root_fields():
     assert "size" not in site
     assert "rotation" not in site
     assert "occupied_by" not in site
+    assert dumped["sites_initialized"] is True
+
+
+def test_old_experiment_site_snapshot_is_migrated_as_initialized_and_stable():
+    experiment_path = (
+        Path(__file__).resolve().parents[2]
+        / "unilabos"
+        / "test"
+        / "experiments"
+        / "prcxi_9320_slim.json"
+    )
+    raw = json.loads(experiment_path.read_text(encoding="utf-8"))
+
+    tree = ResourceTreeSet.from_raw_dict_list(deepcopy(raw["nodes"]))
+    resources_with_sites = [
+        node.res_content for node in tree.all_nodes if node.res_content.sites
+    ]
+
+    assert resources_with_sites
+    assert all(resource.sites_initialized for resource in resources_with_sites)
+    first_dump = tree.dump()
+    restored = ResourceTreeSet.load(deepcopy(first_dump))
+    assert restored.dump() == first_dump
+
+
+def test_available_sites_are_compared_after_legacy_geometry_normalization():
+    resource = ResourceDict.model_validate(
+        _resource_payload(
+            available_sites=[
+                {
+                    "index": "A1",
+                    "label": "A1",
+                    "position_x": 1,
+                    "width": 10,
+                    "length": 20,
+                }
+            ],
+            config={
+                "type": "StrictCarrier",
+                "available_sites": [
+                    {
+                        "index": "A1",
+                        "label": "A1",
+                        "position": {"x": 1},
+                        "size": {"width": 10, "height": 20},
+                    }
+                ],
+            },
+        )
+    )
+
+    assert resource.available_sites is not None
+    assert resource.available_sites[0].position_x == 1
+    assert resource.available_sites[0].length == 20
+
+
+def test_initialized_sites_must_match_available_site_fixed_definition():
+    owner_uuid = str(uuid4())
+    with pytest.raises(ValidationError, match="固定定义.*冲突"):
+        ResourceDict.model_validate(
+            _resource_payload(
+                uuid=owner_uuid,
+                template_name="StrictCarrier",
+                available_sites=[{"index": "A1", "label": "A1", "width": 10}],
+                sites_initialized=True,
+                sites=[
+                    {
+                        "schema_version": 1,
+                        "uuid": str(uuid4()),
+                        "template_name": "StrictCarrier",
+                        "material_uuid": owner_uuid,
+                        "index": "A1",
+                        "label": "A1",
+                        "width": 11,
+                    }
+                ],
+            )
+        )
+
+    with pytest.raises(ValidationError, match="缺少.*实例 Site"):
+        ResourceDict.model_validate(
+            _resource_payload(
+                uuid=owner_uuid,
+                template_name="StrictCarrier",
+                available_sites=[{"index": "A1", "label": "A1"}],
+                sites_initialized=True,
+                sites=None,
+            )
+        )
+
+    pending = ResourceDict.model_validate(
+        _resource_payload(
+            uuid=owner_uuid,
+            template_name="StrictCarrier",
+            available_sites=[{"index": "A1", "label": "A1"}],
+            sites=[],
+        )
+    )
+    assert pending.sites_initialized is False
+    assert pending.sites == []
 
 
 def test_canonical_site_rejects_unknown_or_conflicting_fields():
@@ -512,19 +616,28 @@ def test_site_snapshot_merge_is_uuid_based_and_never_deletes_missing_sites():
             "meta_data": {},
         },
     ]
+    occupant_uuid = str(uuid4())
     incoming = [
         {
             **current[0],
-            "visible": False,
-            "meta_data": {"vendor": {"stable": 9}},
+            "occupied_material_uuid": occupant_uuid,
         }
     ]
 
     merged = merge_resource_sites(current, incoming)
     assert merged is not None
     assert [site["uuid"] for site in merged] == [first_uuid, second_uuid]
-    assert merged[0]["visible"] is False
-    assert merged[0]["meta_data"] == {"vendor": {"stable": 9, "old": 2}}
+    assert merged[0]["occupied_material_uuid"] == occupant_uuid
+    assert merged[0]["visible"] is True
+    assert merged[0]["meta_data"] == current[0]["meta_data"]
+
+    fixed_field_change = [{**incoming[0], "visible": False}]
+    with pytest.raises(ValueError, match="不可变字段 visible 冲突"):
+        merge_resource_sites(current, fixed_field_change)
+
+    metadata_change = [{**incoming[0], "meta_data": {"vendor": {"stable": 9}}}]
+    with pytest.raises(ValueError, match="不可变字段 meta_data 冲突"):
+        merge_resource_sites(current, metadata_change)
 
     conflicting = [{**incoming[0], "uuid": str(uuid4())}]
     with pytest.raises(ValueError, match="身份冲突"):
@@ -551,3 +664,55 @@ def test_graphio_keeps_protocol_fields_at_resource_root():
     assert dumped["config"]["vendor_config"] == "driver-only"
     assert "sites" not in dumped["config"]
     assert "template_name" not in dumped["config"]
+
+    transport_uuid = str(uuid4())
+    transport_node = _resource_payload(
+        uuid="",
+        data={"unilabos_uuid": transport_uuid},
+    )
+    transport_tree = graphio.canonicalize_nodes_data([transport_node])
+    transported = transport_tree.dump()[0][0]
+    assert transported["uuid"] == transport_uuid
+    assert "unilabos_uuid" not in transported["data"]
+
+
+def test_ros_resource_config_transport_normalizes_root_site_fields():
+    message_converter = pytest.importorskip(
+        "unilabos.ros.msgs.message_converter",
+        reason="ROS 消息转换依赖 Jazzy 版 unilabos_msgs.Resource",
+        exc_type=ImportError,
+    )
+    site_uuid = str(uuid4())
+    owner_uuid = str(uuid4())
+    config = message_converter.obtain_config_with_root_fields(
+        {
+            "config": {
+                "available_sites": [
+                    {
+                        "index": "A1",
+                        "label": "A1",
+                        "position": {"x": 1},
+                    }
+                ]
+            },
+            "template_name": "StrictCarrier",
+            "available_sites": [
+                {"index": "A1", "label": "A1", "position_x": 1}
+            ],
+            "sites": [
+                ResourceSite(
+                    uuid=site_uuid,
+                    template_name="StrictCarrier",
+                    material_uuid=owner_uuid,
+                    index="A1",
+                    label="A1",
+                    position_x=1,
+                )
+            ],
+            "sites_initialized": True,
+        }
+    )
+
+    assert config["available_sites"][0]["position_x"] == 1
+    assert config["sites"][0]["uuid"] == site_uuid
+    assert config["sites_initialized"] is True

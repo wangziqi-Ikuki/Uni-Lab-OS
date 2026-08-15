@@ -1,4 +1,4 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -127,3 +127,34 @@ def test_template_name_rejects_conflicting_extra():
                 extra={EXTRA_RESOURCE_CLASS: "LegacyTemplate"},
             )
         )
+
+
+def test_ros_transport_uuid_is_promoted_once_and_removed_from_data():
+    transport_uuid = str(uuid4())
+    resource = ResourceDict.model_validate(
+        _resource_payload(
+            uuid="",
+            data={"unilabos_uuid": transport_uuid, "runtime": "kept"},
+        )
+    )
+
+    assert resource.uuid == transport_uuid
+    assert resource.data == {"runtime": "kept"}
+    assert ResourceDict.model_validate(resource.model_dump(by_alias=True)).uuid == transport_uuid
+
+
+def test_ros_transport_uuid_rejects_conflicting_root_uuid():
+    with pytest.raises(ValidationError, match="uuid.*data.unilabos_uuid.*冲突"):
+        ResourceDict.model_validate(
+            _resource_payload(
+                uuid=str(uuid4()),
+                data={"unilabos_uuid": str(uuid4())},
+            )
+        )
+
+
+def test_resource_without_cloud_or_transport_uuid_gets_local_identity():
+    resource = ResourceDict.model_validate(_resource_payload(uuid=""))
+
+    assert resource.uuid
+    UUID(resource.uuid)
