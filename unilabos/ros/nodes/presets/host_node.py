@@ -1,13 +1,28 @@
 import collections
+import copy
+import importlib
 import json
 import threading
 import time
 import traceback
 import uuid
+from copy import deepcopy
 
 from unilabos.utils.tools import fast_dumps_str as _fast_dumps_str, fast_loads as _fast_loads
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional, Dict, Any, List, ClassVar, Set, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Optional,
+    Dict,
+    Any,
+    Iterable,
+    List,
+    ClassVar,
+    Mapping,
+    Set,
+    Tuple,
+    Union,
+)
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
@@ -27,6 +42,13 @@ from unilabos_msgs.srv._serial_command import SerialCommand_Request, SerialComma
 from unique_identifier_msgs.msg import UUID
 
 from unilabos.registry.decorators import device, action, NodeType, ActionInputHandle, ActionOutputHandle, DataSource
+from unilabos.registry.action_policy import (
+    ERROR_DECISION_TARGET_BACKEND,
+    ERROR_DECISION_TARGET_MICRO_BACKEND,
+    SUCCESS_TYPE_OPERATOR_INTERVENTION,
+    SUCCESS_TYPE_SKIP,
+    resolve_error_options_by_names,
+)
 from unilabos.registry.placeholder_type import (
     ResourceSlot,
     DeviceSlot,
@@ -50,6 +72,9 @@ from unilabos.resources.resource_tracker import (
     RETURN_UNILABOS_SAMPLES,
     JSON_UNILABOS_PARAM,
     PARAM_SAMPLE_UUIDS, SampleUUIDsType, LabSample,
+    PLR_CONFIG_ROOT_KEYS,
+    TRACKER_STATE_KEYS,
+    merge_resource_sites,
 )
 from unilabos.ros.initialize_device import initialize_device_from_dict
 from unilabos.ros.msgs.message_converter import (
@@ -65,7 +90,11 @@ from unilabos.utils import logger
 from unilabos.utils.exception import DeviceClassInvalid
 from unilabos.utils.log import warning
 from unilabos.utils.type_check import serialize_result_info
-from unilabos.config.config import BasicConfig
+from unilabos.config.config import (
+    BasicConfig,
+    HOST_NODE_REGISTRY_NAME,
+    resolve_host_node_name,
+)
 
 if TYPE_CHECKING:
     from unilabos.app.ws_client import QueueItem
@@ -219,6 +248,21 @@ class HostNode(BaseROS2DeviceNode):
             bridges: 桥接器列表
             discovery_interval: 设备发现间隔（秒），默认5秒
         """
+        device_id = resolve_host_node_name(device_id)
+        conflicting_node = next(
+            (
+                node
+                for node in resources_config.all_nodes
+                if node.res_content.id == device_id
+            ),
+            None,
+        )
+        if conflicting_node is not None:
+            raise ValueError(
+                f"HostNode runtime name '{device_id}' conflicts with an existing "
+                f"resource of class '{conflicting_node.res_content.klass}'"
+            )
+        BasicConfig.host_node_name = device_id
         if self._instance is not None:
             self._instance.lab_logger().critical("[Host Node] HostNode instance already exists.")
 
@@ -238,14 +282,15 @@ class HostNode(BaseROS2DeviceNode):
             bridges = []
         self.bridges = bridges
 
-        # 创建 host_node 作为一个单独的 ResourceTree
+        # 创建 HostNode 实例作为一个单独的 ResourceTree。class/registry_name
+        # 保持稳定的 host_node；id/name 使用可配置的运行时实例名。
         host_node_dict = {
-            "id": "host_node",
+            "id": device_id,
             "uuid": str(uuid.uuid4()),
             "parent_uuid": "",
-            "name": "host_node",
+            "name": device_id,
             "type": "device",
-            "class": "host_node",
+            "class": HOST_NODE_REGISTRY_NAME,
             "config": {},
             "data": {},
             "children": [],
@@ -302,10 +347,12 @@ class HostNode(BaseROS2DeviceNode):
             self,
             driver_instance=self,
             device_id=device_id,
-            registry_name="host_node",
+            registry_name=HOST_NODE_REGISTRY_NAME,
             device_uuid=host_node_dict["uuid"],
             status_types={},
-            action_value_mappings=lab_registry.device_type_registry["host_node"]["class"]["action_value_mappings"],
+            action_value_mappings=lab_registry.device_type_registry[HOST_NODE_REGISTRY_NAME]["class"][
+                "action_value_mappings"
+            ],
             hardware_interface={},
             print_publish=False,
             resource_tracker=self._resource_tracker,  # host node并不是通过initialize 包一层传进来的
@@ -317,41 +364,42 @@ class HostNode(BaseROS2DeviceNode):
         self.device_machine_names: Dict[str, str] = {
             device_id: "本地",
         }  # 存储设备ID到机器名称的映射
+        host_action_prefix = self.namespace
         self._action_clients: Dict[str, ActionClient] = {  # 为了方便了解实际的数据类型，host的默认写好
-            "/devices/host_node/create_resource": ActionClient(
+            f"{host_action_prefix}/create_resource": ActionClient(
                 self,
                 ResourceCreateFromOuterEasy,
-                "/devices/host_node/create_resource",
+                f"{host_action_prefix}/create_resource",
                 callback_group=self.callback_group,
             ),
-            "/devices/host_node/create_resource_detailed": ActionClient(
+            f"{host_action_prefix}/create_resource_detailed": ActionClient(
                 self,
                 ResourceCreateFromOuter,
-                "/devices/host_node/create_resource_detailed",
+                f"{host_action_prefix}/create_resource_detailed",
                 callback_group=self.callback_group,
             ),
-            "/devices/host_node/test_latency": ActionClient(
+            f"{host_action_prefix}/test_latency": ActionClient(
                 self,
                 EmptyIn,
-                "/devices/host_node/test_latency",
+                f"{host_action_prefix}/test_latency",
                 callback_group=self.callback_group,
             ),
-            "/devices/host_node/test_resource": ActionClient(
+            f"{host_action_prefix}/test_resource": ActionClient(
                 self,
                 EmptyIn,
-                "/devices/host_node/test_resource",
+                f"{host_action_prefix}/test_resource",
                 callback_group=self.callback_group,
             ),
-            "/devices/host_node/_execute_driver_command": ActionClient(
+            f"{host_action_prefix}/_execute_driver_command": ActionClient(
                 self,
                 StrSingleInput,
-                "/devices/host_node/_execute_driver_command",
+                f"{host_action_prefix}/_execute_driver_command",
                 callback_group=self.callback_group,
             ),
-            "/devices/host_node/_execute_driver_command_async": ActionClient(
+            f"{host_action_prefix}/_execute_driver_command_async": ActionClient(
                 self,
                 StrSingleInput,
-                "/devices/host_node/_execute_driver_command_async",
+                f"{host_action_prefix}/_execute_driver_command_async",
                 callback_group=self.callback_group,
             ),
         }  # 用来存储多个ActionClient实例
@@ -360,6 +408,14 @@ class HostNode(BaseROS2DeviceNode):
         }  # device_id -> action_value_mappings(本地+远程设备统一存储)
         self._slave_registry_configs: Dict[str, Dict] = {}  # registry_name -> registry_config(含action_value_mappings)
         self._goals: Dict[str, Any] = {}  # 用来存储多个目标的状态
+        # 异常决策只存在于 Host：设备返回结构化失败，Host 保留原 job 并负责恢复动作。
+        self._error_execution_contexts: Dict[str, Dict[str, Any]] = {}
+        self._pending_action_error_decisions: Dict[str, Dict[str, Any]] = {}
+        self._pending_action_error_decisions_lock = threading.RLock()
+        # 已请求取消的 job：抑制后续 retry/fallback/异常决策，终态只产生一次
+        self._canceled_jobs: Set[str] = set()
+        # 设备状态联锁策略（device_id -> {property_name -> normalized status_policy}）
+        self._status_policies: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._online_devices: Set[str] = {f"{self.namespace}/{device_id}"}  # 用于跟踪在线设备
         self._last_discovery_time = 0.0  # 上次设备发现的时间
         self._discovery_lock = threading.Lock()  # 设备发现的互斥锁
@@ -418,6 +474,23 @@ class HostNode(BaseROS2DeviceNode):
             if hasattr(bridge, "publish_host_ready"):
                 bridge.publish_host_ready()
                 self.lab_logger().debug(f"Host ready signal sent via {bridge.__class__.__name__}")
+
+    def _bridge_for(self, method_name: str) -> Optional[Any]:
+        """Return the explicitly configured bridge for one side effect.
+
+        Scheduler/status bridges must never make legacy material writes become
+        implicitly enabled.  Material Authority is selected in ``main.py`` by
+        deciding whether the Backend HTTP client is present in ``self.bridges``.
+        """
+
+        return next(
+            (
+                bridge
+                for bridge in self.bridges
+                if callable(getattr(bridge, method_name, None))
+            ),
+            None,
+        )
 
     def _send_re_register(self, sclient, device_namespace: str):
         """
@@ -501,6 +574,31 @@ class HostNode(BaseROS2DeviceNode):
                 )
                 self._background_threads.append(t)
                 t.start()
+
+        # Discovery Server v2 may withhold the remote node graph while still
+        # matching the Action endpoints we created from Slave registration.
+        # Keep a device online only when at least one of those ROS clients is
+        # actually ready; HostLink heartbeat alone never satisfies this test.
+        for edge_device_id, namespace in self.devices_names.items():
+            if edge_device_id == self.device_id or not namespace.startswith(
+                "/devices/"
+            ):
+                continue
+            device_key = f"{namespace}/{edge_device_id}"
+            if device_key in current_devices:
+                continue
+            action_prefix = f"{namespace}/"
+            action_clients = [
+                client
+                for action_id, client in self._action_clients.items()
+                if action_id.startswith(action_prefix)
+            ]
+            if self._has_ready_action_client(action_clients):
+                current_devices.add(device_key)
+                if device_key not in self._online_devices:
+                    self._report_action_locks_free(
+                        self._routable_reported_action_pairs(edge_device_id)
+                    )
 
         # 检测离线设备
         offline_devices = self._online_devices - current_devices
@@ -588,6 +686,177 @@ class HostNode(BaseROS2DeviceNode):
 
         # 发现新 action 后主动上报其 free 锁状态
         self._report_action_locks_free(new_action_pairs)
+
+    @staticmethod
+    def _resolve_reported_action_type(action_type: Any) -> Any:
+        """Resolve a Slave registry's JSON-safe action type back to a ROS class."""
+
+        if isinstance(action_type, type):
+            return action_type
+        type_name = str(action_type or "").strip()
+        if type_name.startswith("<class '") and type_name.endswith("'>"):
+            type_name = type_name[8:-2]
+        if not type_name:
+            raise ValueError("empty ROS action type")
+        if "/" in type_name:
+            return get_ros_type_by_msgname(type_name)
+        if "." in type_name:
+            module_name, class_name = type_name.rsplit(".", 1)
+            return getattr(importlib.import_module(module_name), class_name)
+        # Old YAML/HTTP registries may contain only the exported class name.
+        from unilabos.config.config import ROSConfig
+
+        for module_name in ROSConfig.modules:
+            if not module_name.endswith(".action"):
+                continue
+            module = importlib.import_module(module_name)
+            resolved = getattr(module, type_name, None)
+            if resolved is not None:
+                return resolved
+        raise ValueError(f"unknown ROS action type: {type_name}")
+
+    @staticmethod
+    def _has_ready_action_client(
+        clients: Iterable[Any],
+        wait_timeout: float = 0.0,
+    ) -> bool:
+        """Return whether any ROS Action endpoint has actually matched.
+
+        ``server_is_ready`` may raise while an rclpy context is shutting down;
+        discovery polling must treat that as unavailable instead of killing its
+        timer callback.  ``wait_timeout`` is a total budget shared by every
+        client, not a per-action delay.
+        """
+
+        candidates = list(clients)
+        deadline = time.monotonic() + max(float(wait_timeout), 0.0)
+        while candidates:
+            for client in candidates:
+                try:
+                    if client.server_is_ready():
+                        return True
+                except Exception:  # noqa: BLE001 - rclpy teardown/race
+                    continue
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(0.05, max(deadline - time.monotonic(), 0.0)))
+        return False
+
+    def _routable_reported_action_pairs(
+        self,
+        device_id: str,
+    ) -> List[Tuple[str, str]]:
+        """Actions with a concrete ROS client, including JSON command multiplexing."""
+
+        namespace = f"/devices/{device_id}"
+        pairs: List[Tuple[str, str]] = []
+        for action_name, mapping in self._action_value_mappings.get(device_id, {}).items():
+            if not isinstance(mapping, dict):
+                continue
+            mapping_type = str(mapping.get("type") or "")
+            if action_name.startswith("auto-") or mapping_type.startswith("UniLabJsonCommand"):
+                generic = (
+                    "_execute_driver_command_async"
+                    if mapping_type.startswith("UniLabJsonCommandAsync")
+                    else "_execute_driver_command"
+                )
+                action_id = f"{namespace}/{generic}"
+            else:
+                action_id = f"{namespace}/{action_name}"
+            if action_id in self._action_clients:
+                pairs.append((device_id, action_name))
+        return pairs
+
+    def _register_reported_remote_device(
+        self,
+        device_id: str,
+        action_mappings: Dict[str, Any],
+    ) -> None:
+        """Create matching ROS ActionClients when a Slave reports device readiness.
+
+        Discovery Server v2 intentionally forwards only matching endpoints.  The
+        Slave's ``SYNC_SLAVE_NODE_INFO`` therefore acts as the deterministic cue
+        for HostNode to create its clients; the command and result remain normal
+        ROS Action traffic.
+        """
+
+        namespace = f"/devices/{device_id}"
+        self.devices_names[device_id] = namespace
+        self._action_value_mappings[device_id] = action_mappings
+        needs_json_sync = False
+        needs_json_async = False
+
+        for action_name, mapping in action_mappings.items():
+            if not isinstance(mapping, dict):
+                continue
+            mapping_type = mapping.get("type")
+            mapping_type_name = str(mapping_type or "")
+            if action_name.startswith("auto-") or mapping_type_name.startswith(
+                "UniLabJsonCommand"
+            ):
+                if mapping_type_name.startswith("UniLabJsonCommandAsync"):
+                    needs_json_async = True
+                else:
+                    needs_json_sync = True
+                continue
+
+            action_id = f"{namespace}/{action_name}"
+            if action_id in self._action_clients:
+                continue
+            try:
+                resolved_type = self._resolve_reported_action_type(mapping_type)
+                self._action_clients[action_id] = ActionClient(
+                    self,
+                    resolved_type,
+                    action_id,
+                    callback_group=self.callback_group,
+                )
+                self.lab_logger().info(
+                    f"[Host Node] Created directed ActionClient: {action_id}"
+                )
+            except Exception as exc:
+                self.lab_logger().warning(
+                    f"[Host Node] Could not create directed ActionClient "
+                    f"{action_id}: {exc}; periodic ROS graph discovery will retry"
+                )
+
+        generic_actions = []
+        if needs_json_sync:
+            generic_actions.append("_execute_driver_command")
+        if needs_json_async:
+            generic_actions.append("_execute_driver_command_async")
+        for generic_action in generic_actions:
+            action_id = f"{namespace}/{generic_action}"
+            if action_id not in self._action_clients:
+                self._action_clients[action_id] = ActionClient(
+                    self,
+                    StrSingleInput,
+                    action_id,
+                    callback_group=self.callback_group,
+                )
+                self.lab_logger().info(
+                    f"[Host Node] Created directed ActionClient: {action_id}"
+                )
+
+        routable_action_pairs = self._routable_reported_action_pairs(device_id)
+        action_clients = [
+            client
+            for action_id, client in self._action_clients.items()
+            if action_id.startswith(f"{namespace}/")
+        ]
+        if self._has_ready_action_client(action_clients, wait_timeout=1.0):
+            device_key = f"{namespace}/{device_id}"
+            self._online_devices.add(device_key)
+            self._report_action_locks_free(routable_action_pairs)
+            self.lab_logger().info(
+                f"[Host Node] Remote device ready through ROS: {device_id} "
+                f"({len(routable_action_pairs)} actions)"
+            )
+        else:
+            self.lab_logger().info(
+                f"[Host Node] Remote device registered: {device_id}; waiting for "
+                "ROS Action endpoint matching"
+            )
 
     async def create_resource_detailed(
         self,
@@ -720,6 +989,26 @@ class HostNode(BaseROS2DeviceNode):
         self.devices_instances[device_id] = d
         # noinspection PyProtectedMember
         self._action_value_mappings[device_id] = d._ros_node._action_value_mappings
+        # 状态联锁：扫描驱动类上 @topic_config(status_policy=...) 声明，
+        # 写入 Host 权威副本（StatusIncidentManager 经 resolver 读取）
+        try:
+            from unilabos.registry.status_policy import collect_status_policies
+
+            # noinspection PyProtectedMember
+            driver_instance = getattr(d._ros_node, "driver_instance", None)
+            if driver_instance is not None:
+                policies = collect_status_policies(type(driver_instance))
+                if policies:
+                    self._status_policies[device_id] = policies
+                    self.lab_logger().info(
+                        f"[Host Node] Device {device_id} status policies: "
+                        f"{sorted(policies.keys())}"
+                    )
+        except Exception:  # noqa: BLE001 - 策略扫描失败不阻断设备装配
+            self.lab_logger().warning(
+                f"[Host Node] collect status policies failed for {device_id}: "
+                f"{traceback.format_exc()}"
+            )
         new_action_pairs: List[Tuple[str, str]] = []
         # 仅为建独立 ROS ActionServer 的动作创建 ActionClient：
         # auto-/UniLabJsonCommand 动作无 ROS action server，无法也无需建 ActionClient。
@@ -857,6 +1146,11 @@ class HostNode(BaseROS2DeviceNode):
         action_kwargs: Dict[str, Any],
         sample_material: Dict[str, str],
         server_info: Optional[Dict[str, Any]] = None,
+        *,
+        transport_goal_id: Optional[str] = None,
+        result_item: Optional["QueueItem"] = None,
+        recovery_suc_type: Optional[str] = None,
+        cache_error_context: bool = True,
     ) -> None:
         """
         向设备发送目标请求
@@ -866,9 +1160,11 @@ class HostNode(BaseROS2DeviceNode):
             action_kwargs: 动作参数
             server_info: 服务器发送信息，包含发送时间戳等
         """
-        u = uuid.UUID(item.job_id)
+        callback_item = result_item or item
+        u = uuid.UUID(transport_goal_id or item.job_id)
         device_id = item.device_id
         action_name = item.action_name
+        original_action_kwargs = dict(action_kwargs)
 
         if BasicConfig.test_mode:
             action_id = f"/devices/{device_id}/{action_name}"
@@ -901,21 +1197,61 @@ class HostNode(BaseROS2DeviceNode):
         if action_id not in self._action_clients:
             raise ValueError(f"ActionClient {action_id} not found.")
 
-        action_client: ActionClient = self._action_clients[action_id]
-        goal_msg = convert_to_ros_msg(action_client._action_type.Goal(), action_kwargs)
+        context_cached = False
+        if cache_error_context:
+            existing = self._error_execution_contexts.get(callback_item.job_id, {})
+            self._error_execution_contexts[callback_item.job_id] = {
+                "item": callback_item,
+                "action_type": action_type,
+                "action_kwargs": original_action_kwargs,
+                "sample_material": dict(sample_material),
+                "server_info": dict(server_info) if server_info else None,
+                "retry_count": int(existing.get("retry_count", 0)),
+            }
+            context_cached = True
 
-        # self.lab_logger().trace(f"[Host Node] Sending goal for {action_id}: {str(goal_msg)[:1000]}")
-        self.lab_logger().trace(f"[Host Node] Sending goal for {action_id}: {action_kwargs}")
-        self.lab_logger().trace(f"[Host Node] Sending goal for {action_id}: {goal_msg}")
-        action_client.wait_for_server()
-        goal_uuid_obj = UUID(uuid=list(u.bytes))
+        try:
+            action_client: ActionClient = self._action_clients[action_id]
+            goal_msg = convert_to_ros_msg(action_client._action_type.Goal(), action_kwargs)
 
-        future = action_client.send_goal_async(
-            goal_msg,
-            feedback_callback=lambda feedback_msg: self.feedback_callback(item, action_id, feedback_msg),
-            goal_uuid=goal_uuid_obj,
+            target_wrapper = self.devices_instances.get(device_id)
+            target_node = getattr(target_wrapper, "_ros_node", None) if target_wrapper is not None else None
+            if target_node is not None and hasattr(target_node, "register_job_context"):
+                target_node.register_job_context(
+                    str(u),
+                    callback_item.task_id,
+                    callback_item.action_name,
+                    trace_context=callback_item.trace_context,
+                    logical_job_id=callback_item.job_id,
+                )
+
+            # self.lab_logger().trace(f"[Host Node] Sending goal for {action_id}: {str(goal_msg)[:1000]}")
+            self.lab_logger().trace(f"[Host Node] Sending goal for {action_id}: {action_kwargs}")
+            self.lab_logger().trace(f"[Host Node] Sending goal for {action_id}: {goal_msg}")
+            action_client.wait_for_server()
+            goal_uuid_obj = UUID(uuid=list(u.bytes))
+
+            future = action_client.send_goal_async(
+                goal_msg,
+                feedback_callback=lambda feedback_msg: self.feedback_callback(
+                    callback_item,
+                    action_id,
+                    feedback_msg,
+                ),
+                goal_uuid=goal_uuid_obj,
+            )
+        except Exception:
+            if context_cached:
+                self._error_execution_contexts.pop(callback_item.job_id, None)
+            raise
+        future.add_done_callback(
+            lambda f: self.goal_response_callback(
+                callback_item,
+                action_id,
+                f,
+                recovery_suc_type=recovery_suc_type,
+            )
         )
-        future.add_done_callback(lambda f: self.goal_response_callback(item, action_id, f))
 
     def _build_test_mode_return(
         self, device_id: str, action_name: str, action_kwargs: Dict[str, Any]
@@ -957,23 +1293,651 @@ class HostNode(BaseROS2DeviceNode):
         from unilabos.app.web.controller import store_job_result
         store_job_result(job_id, status, return_info, mock_return)
 
+        self._publish_job_started(item)
+
         # 发布状态到桥接器
         for bridge in self.bridges:
             if hasattr(bridge, "publish_job_status"):
                 bridge.publish_job_status(mock_return, item, status, return_info)
+        self._emit_local_action_event(
+            item,
+            "job_status",
+            self._job_status_event_data(
+                item,
+                status,
+                mock_return,
+                return_info,
+            ),
+        )
+        self._error_execution_contexts.pop(job_id, None)
 
-    def goal_response_callback(self, item: "QueueItem", action_id: str, future) -> None:
+    @staticmethod
+    def _job_status_event_data(
+        item: "QueueItem",
+        status: str,
+        feedback_data: Dict[str, Any],
+        return_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """生成与边云 ``job_status.data`` 一致的本地事件载荷。"""
+
+        return {
+            "job_id": item.job_id,
+            "task_id": item.task_id,
+            "device_id": item.device_id,
+            "notebook_id": item.notebook_id,
+            "action_name": item.action_name,
+            "status": status,
+            "feedback_data": feedback_data,
+            "return_info": return_info,
+            "timestamp": time.time(),
+        }
+
+    @staticmethod
+    def _emit_local_action_event(
+        item: "QueueItem",
+        event_type: str,
+        data: Dict[str, Any],
+    ) -> None:
+        """向 Host 微后端发布事件；事件系统故障不得影响 action。"""
+
+        if (
+            getattr(item, "error_decision_target", ERROR_DECISION_TARGET_BACKEND)
+            != ERROR_DECISION_TARGET_MICRO_BACKEND
+        ):
+            return
+        try:
+            from unilabos.app.scheduler.monitor import monitor_bus
+
+            monitor_bus.emit("action", event_type, data)
+        except Exception:  # noqa: BLE001 - 观测链路必须 fail-open
+            pass
+
+    def _finish_error_handled_job(
+        self,
+        item: "QueueItem",
+        status: str,
+        return_info: Dict[str, Any],
+        result_data: Dict[str, Any],
+    ) -> None:
+        """结束由 Host 管理的异常决策 job，并释放正常队列状态。"""
+
+        job_id = item.job_id
+        self._goals.pop(job_id, None)
+        self._error_execution_contexts.pop(job_id, None)
+        self._canceled_jobs.discard(job_id)
+        with self._pending_action_error_decisions_lock:
+            stale_ids = [
+                decision_id
+                for decision_id, pending in self._pending_action_error_decisions.items()
+                if pending.get("job_id") == job_id
+            ]
+            for decision_id in stale_ids:
+                pending = self._pending_action_error_decisions.pop(decision_id)
+                timer = pending.get("timer")
+                if timer is not None:
+                    timer.cancel()
+
+        try:
+            from unilabos.app.web.controller import store_job_result
+
+            store_job_result(job_id, status, return_info, result_data)
+        except ImportError:
+            pass
+        except Exception as ex:  # noqa: BLE001 - 不能阻断队列终态上报
+            self.lab_logger().warning(
+                f"[Host Node] Store job result failed for {job_id[:8]}: {ex}"
+            )
+
+        for bridge in self.bridges:
+            if hasattr(bridge, "publish_job_status"):
+                bridge.publish_job_status(result_data, item, status, return_info)
+        self._emit_local_action_event(
+            item,
+            "job_status",
+            self._job_status_event_data(
+                item,
+                status,
+                result_data,
+                return_info,
+            ),
+        )
+
+    def _begin_action_error_decision(
+        self,
+        item: "QueueItem",
+        return_info: Dict[str, Any],
+        result_data: Dict[str, Any],
+    ) -> bool:
+        """设备失败后在 Host 创建决策点；成功上报时原 job 继续保持 pending。"""
+
+        raw_error_info = return_info.get("error_info")
+        if not isinstance(raw_error_info, dict):
+            return False
+        action_mappings = self._action_value_mappings.get(item.device_id, {})
+        report_action_name = str(
+            raw_error_info.get("action_name") or item.action_name
+        )
+        candidates = [report_action_name, item.action_name]
+        candidates.extend(
+            f"auto-{candidate}"
+            for candidate in list(candidates)
+            if not candidate.startswith("auto-")
+        )
+        policy = None
+        for candidate in candidates:
+            mapping = action_mappings.get(candidate)
+            if isinstance(mapping, dict) and mapping.get("error_policy"):
+                policy = mapping["error_policy"]
+                break
+        if not isinstance(policy, Mapping):
+            return False
+        if item.job_id in self._canceled_jobs:
+            # 已取消的 job 不再进入异常决策（不允许 retry/fallback 复活）
+            return False
+        exception_mro = raw_error_info.get("exception_mro")
+        if not isinstance(exception_mro, list):
+            exception_mro = [
+                str(raw_error_info.get("exception_type") or "Exception")
+            ]
+        options = resolve_error_options_by_names(policy, exception_mro)
+        if not options:
+            return False
+
+        # 重试预算耗尽（或缺少重试上下文）时不再向前端展示 retry 选项，
+        # 避免用户选择一个必然失败的动作（吸收自 feat/yb-error-handling）。
+        execution_context_probe = self._error_execution_contexts.get(item.job_id)
+        retries_used = int((execution_context_probe or {}).get("retry_count", 0))
+        max_retries_allowed = int(policy.get("max_retries", 3))
+        retry_exhausted = (
+            execution_context_probe is None or retries_used >= max_retries_allowed
+        )
+        exhaustion_note = ""
+        if retry_exhausted and any(
+            option.get("action") == "retry" for option in options
+        ):
+            options = [
+                option for option in options if option.get("action") != "retry"
+            ]
+            if execution_context_probe is None:
+                exhaustion_note = "缺少原动作上下文，无法重试"
+            else:
+                exhaustion_note = (
+                    f"已达到最大重试次数（{retries_used}/{max_retries_allowed}）"
+                )
+            if not options:
+                return False
+        error_info = {
+            **raw_error_info,
+            "options": options,
+            "max_retries": int(policy.get("max_retries", 3)),
+            "decision_timeout_seconds": float(
+                policy.get("decision_timeout_seconds", 300.0)
+            ),
+            "default_on_decision_timeout": str(
+                policy.get("default_on_decision_timeout", "abort")
+            ),
+        }
+        # 运行时兜底（P0-3）：timeout 默认动作若已不在本次实际展示的 options 中
+        # （如 retry 被"耗尽隐藏"过滤掉），钳制为 abort，绝不执行未展示的动作。
+        displayed_actions = {str(option.get("action")) for option in options}
+        if (
+            error_info["default_on_decision_timeout"] != "abort"
+            and error_info["default_on_decision_timeout"] not in displayed_actions
+        ):
+            self.lab_logger().warning(
+                f"[Host Node] Job {item.job_id[:8]} timeout 默认动作 "
+                f"{error_info['default_on_decision_timeout']!r} 不在展示 options 中，钳制为 abort"
+            )
+            error_info["default_on_decision_timeout"] = "abort"
+        if exhaustion_note:
+            base_message = str(
+                error_info.get("error_message") or return_info.get("error", "")
+            )
+            error_info["error_message"] = (
+                f"{base_message}\n{exhaustion_note}" if base_message else exhaustion_note
+            )
+        decision_target = str(
+            getattr(item, "error_decision_target", ERROR_DECISION_TARGET_BACKEND)
+        )
+        if decision_target not in {
+            ERROR_DECISION_TARGET_BACKEND,
+            ERROR_DECISION_TARGET_MICRO_BACKEND,
+        }:
+            self.lab_logger().warning(
+                f"[Host Node] 未知异常决策目标 {decision_target!r}，按后端通道处理"
+            )
+            decision_target = ERROR_DECISION_TARGET_BACKEND
+
+        execution_context = self._error_execution_contexts.get(item.job_id)
+        if execution_context is None:
+            self.lab_logger().warning(
+                f"[Host Node] Job {item.job_id[:8]} 缺少重试上下文，仅支持 skip/abort"
+            )
+
+        decision_id = str(uuid.uuid4())
+        pending = {
+            "decision_id": decision_id,
+            "job_id": item.job_id,
+            "item": item,
+            "return_info": dict(return_info),
+            "result_data": dict(result_data),
+            "error_info": dict(error_info),
+            "execution_context": execution_context,
+            "decision_target": decision_target,
+            "report": None,
+            "resolving": False,
+            "timer": None,
+        }
+        with self._pending_action_error_decisions_lock:
+            self._pending_action_error_decisions[decision_id] = pending
+
+        created_at = time.time()
+        timeout_seconds = float(error_info.get("decision_timeout_seconds", 300.0))
+        report = {
+            "decision_id": decision_id,
+            "device_id": item.device_id,
+            "action_name": error_info.get("action_name") or item.action_name,
+            "task_id": item.task_id,
+            "job_id": item.job_id,
+            "exception_type": error_info.get("exception_type", "Exception"),
+            "error_message": error_info.get("error_message", return_info.get("error", "")),
+            "traceback": error_info.get("traceback", return_info.get("error", "")),
+            "options": options,
+            "retry_count": int((execution_context or {}).get("retry_count", 0)),
+            "max_retries": int(error_info.get("max_retries", 3)),
+            "created_at": created_at,
+            "decision_timeout_seconds": timeout_seconds,
+            "expires_at": created_at + timeout_seconds,
+            "default_on_decision_timeout": error_info.get(
+                "default_on_decision_timeout",
+                "abort",
+            ),
+            "require_confirmation": True,
+        }
+        for key in ("category", "severity"):
+            if error_info.get(key) is not None:
+                report[key] = error_info[key]
+        pending["report"] = report
+
+        self._goals.pop(item.job_id, None)
+        timer = threading.Timer(
+            timeout_seconds,
+            self._handle_action_error_decision_timeout,
+            args=(decision_id,),
+        )
+        timer.daemon = True
+        pending["timer"] = timer
+        timer.start()
+
+        # 本地任务由微后端直接读取 Host pending；云端任务只投递给后端 bridge。
+        accepted = decision_target == ERROR_DECISION_TARGET_MICRO_BACKEND
+        if decision_target == ERROR_DECISION_TARGET_BACKEND:
+            for bridge in self.bridges:
+                publish = getattr(bridge, "publish_job_error_decision_required", None)
+                if not callable(publish):
+                    continue
+                try:
+                    if publish(report):
+                        accepted = True
+                        break
+                except Exception as ex:  # noqa: BLE001 - 逐个尝试决策通道
+                    self.lab_logger().warning(
+                        f"[Host Node] 异常决策通道失败: {bridge!r}: {ex}"
+                    )
+
+        if not accepted:
+            with self._pending_action_error_decisions_lock:
+                removed = self._pending_action_error_decisions.pop(
+                    decision_id,
+                    None,
+                )
+            if removed is not None:
+                timer.cancel()
+            return False
+
+        with self._pending_action_error_decisions_lock:
+            still_pending = decision_id in self._pending_action_error_decisions
+        if still_pending:
+            self._emit_local_action_event(
+                item,
+                "job_error_decision_required",
+                deepcopy(report),
+            )
+            self.lab_logger().info(
+                f"[Host Node] Job {item.job_id[:8]} 等待异常决策 "
+                f"{decision_id} target={decision_target}"
+            )
+        return True
+
+    def get_pending_action_error_decisions(
+        self,
+        decision_target: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """按决策目标查询 Host 持有的 pending 报告。"""
+
+        with self._pending_action_error_decisions_lock:
+            reports = [
+                deepcopy(pending["report"])
+                for pending in self._pending_action_error_decisions.values()
+                if pending.get("report") is not None
+                and (
+                    decision_target is None
+                    or pending.get("decision_target") == decision_target
+                )
+            ]
+        return reports
+
+    def _handle_action_error_decision_timeout(self, decision_id: str) -> None:
+        with self._pending_action_error_decisions_lock:
+            pending = self._pending_action_error_decisions.get(decision_id)
+            if pending is None:
+                return
+            error_info = pending["error_info"]
+            job_id = pending["job_id"]
+        self.handle_action_error_decision(
+            decision_id,
+            job_id,
+            {
+                "decision_id": decision_id,
+                "job_id": job_id,
+                "action": error_info.get("default_on_decision_timeout", "abort"),
+                "reason": "decision_timeout",
+            },
+        )
+
+    def handle_action_error_decision(
+        self,
+        decision_id: str,
+        job_id: str,
+        decision: Dict[str, Any],
+        *,
+        decision_target: Optional[str] = None,
+    ) -> bool:
+        """在 Host 上处理决策，并通过现有 ActionClient 发起恢复动作。"""
+
+        with self._pending_action_error_decisions_lock:
+            pending = self._pending_action_error_decisions.get(decision_id) if decision_id else None
+            if pending is None and job_id:
+                matches = [
+                    candidate
+                    for candidate in self._pending_action_error_decisions.values()
+                    if candidate.get("job_id") == job_id
+                ]
+                pending = matches[0] if len(matches) == 1 else None
+            if pending is None or pending.get("resolving"):
+                return False
+            if (
+                decision_target is not None
+                and pending.get("decision_target") != decision_target
+            ):
+                return False
+            if job_id and pending["job_id"] != job_id:
+                return False
+            body_decision_id = str(decision.get("decision_id") or "")
+            body_job_id = str(decision.get("job_id") or "")
+            if body_decision_id and body_decision_id != pending["decision_id"]:
+                return False
+            if body_job_id and body_job_id != pending["job_id"]:
+                return False
+            body_device_id = str(decision.get("device_id") or "")
+            if body_device_id and body_device_id != pending["item"].device_id:
+                return False
+
+            selected_option = decision.get("option")
+            if isinstance(selected_option, dict):
+                selected = str(selected_option.get("action") or "abort")
+                for result_key in ("result", "return_value"):
+                    if result_key not in decision and result_key in selected_option:
+                        decision[result_key] = selected_option[result_key]
+            else:
+                selected = str(decision.get("action") or selected_option or "abort")
+            options = pending["error_info"]["options"]
+            option = next(
+                (candidate for candidate in options if str(candidate.get("action")) == selected),
+                None,
+            )
+            if option is None and decision.get("reason") != "decision_timeout":
+                return False
+
+            pending["resolving"] = True
+            self._pending_action_error_decisions.pop(pending["decision_id"], None)
+            timer = pending.get("timer")
+            if timer is not None:
+                timer.cancel()
+
+        item = pending["item"]
+        resolved_payload = {
+            "decision_id": pending["decision_id"],
+            "job_id": pending["job_id"],
+            "task_id": item.task_id,
+            "device_id": item.device_id,
+            "action_name": item.action_name,
+            "selected_action": selected,
+            "reason": str(decision.get("reason") or ""),
+            "resolved_at": time.time(),
+        }
+        self._emit_local_action_event(item, "job_error_decision_resolved", resolved_payload)
+        # 云端任务的决策结果（含超时自动决策）也要上报给后端 bridge，
+        # 避免后端只看到 job 终态而不知道是谁/为何做的决策（吸收自 yb 分支语义）。
+        if pending.get("decision_target") == ERROR_DECISION_TARGET_BACKEND:
+            for bridge in self.bridges:
+                publish = getattr(bridge, "publish_job_error_decision_resolved", None)
+                if not callable(publish):
+                    continue
+                try:
+                    publish(resolved_payload)
+                except Exception:  # noqa: BLE001 - 上报失败不阻断决策执行
+                    self.lab_logger().warning(
+                        f"[Host Node] 决策结果上报 bridge 失败: {traceback.format_exc()}"
+                    )
+
+        if pending["job_id"] in self._canceled_jobs:
+            # 决策受理与取消竞态：取消优先，不执行任何恢复动作
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info("Job was cancelled", False, {}),
+                pending["result_data"],
+            )
+            return True
+
+        if selected == "abort":
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                pending["return_info"],
+                pending["result_data"],
+            )
+            return True
+
+        if selected == "skip":
+            return_value = decision.get("result", decision.get("return_value"))
+            return_info = serialize_result_info(
+                "",
+                True,
+                return_value,
+                suc_type=SUCCESS_TYPE_SKIP,
+            )
+            result_data = dict(pending["result_data"])
+            result_data["return_info"] = json.dumps(return_info, ensure_ascii=False)
+            self._finish_error_handled_job(item, "success", return_info, result_data)
+            return True
+
+        execution_context = pending.get("execution_context")
+        if selected == "retry":
+            if execution_context is None:
+                self._finish_error_handled_job(
+                    item,
+                    "failed",
+                    serialize_result_info("缺少原动作上下文，无法重试", False, {}),
+                    pending["result_data"],
+                )
+                return True
+            retries = int(execution_context.get("retry_count", 0))
+            max_retries = int(pending["error_info"].get("max_retries", 3))
+            if retries >= max_retries:
+                self._finish_error_handled_job(
+                    item,
+                    "failed",
+                    serialize_result_info(
+                        f"action {item.action_name} exceeded {max_retries} retries",
+                        False,
+                        {},
+                    ),
+                    pending["result_data"],
+                )
+                return True
+            execution_context["retry_count"] = retries + 1
+            try:
+                self.send_goal(
+                    execution_context["item"],
+                    execution_context["action_type"],
+                    execution_context["action_kwargs"],
+                    execution_context["sample_material"],
+                    execution_context["server_info"],
+                    transport_goal_id=str(uuid.uuid4()),
+                    cache_error_context=False,
+                )
+            except Exception as ex:  # noqa: BLE001 - 转成原 job 的终态失败
+                self._finish_error_handled_job(
+                    item,
+                    "failed",
+                    serialize_result_info(traceback.format_exc(), False, {}),
+                    {"error": str(ex)},
+                )
+            return True
+
+        fallback = option.get("fallback_action") if isinstance(option, dict) else None
+        if not isinstance(fallback, dict):
+            if "result" in decision or "return_value" in decision:
+                return_value = decision.get("result", decision.get("return_value"))
+                return_info = serialize_result_info(
+                    "",
+                    True,
+                    return_value,
+                    suc_type=SUCCESS_TYPE_OPERATOR_INTERVENTION,
+                )
+                self._finish_error_handled_job(item, "success", return_info, {})
+                return True
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info(
+                    f"error option {selected} missing fallback_action",
+                    False,
+                    {},
+                ),
+                pending["result_data"],
+            )
+            return True
+
+        fallback_name = str(fallback.get("action_name") or "")
+        action_mappings = self._action_value_mappings.get(item.device_id, {})
+        fallback_key = fallback_name
+        mapping = action_mappings.get(fallback_key)
+        if mapping is None:
+            fallback_key = f"auto-{fallback_name}"
+            mapping = action_mappings.get(fallback_key)
+        if not fallback_name or not isinstance(mapping, dict):
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info(
+                    f"fallback action not registered: {fallback_name}",
+                    False,
+                    {},
+                ),
+                pending["result_data"],
+            )
+            return True
+
+        fallback_item = type(item)(
+            task_type=item.task_type,
+            device_id=item.device_id,
+            action_name=fallback_key,
+            task_id=item.task_id,
+            job_id=item.job_id,
+            notebook_id=item.notebook_id,
+            device_action_key=f"/devices/{item.device_id}/{fallback_key}",
+            trace_context=item.trace_context,
+            error_decision_target=decision_target or pending["decision_target"],
+        )
+        try:
+            self.send_goal(
+                fallback_item,
+                str(mapping.get("type") or "UniLabJsonCommand"),
+                dict(fallback.get("params") or {}),
+                {},
+                None,
+                transport_goal_id=str(uuid.uuid4()),
+                result_item=item,
+                recovery_suc_type=SUCCESS_TYPE_OPERATOR_INTERVENTION,
+                cache_error_context=False,
+            )
+        except Exception as ex:  # noqa: BLE001 - 转成原 job 的终态失败
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info(traceback.format_exc(), False, {}),
+                {"error": str(ex)},
+            )
+        return True
+
+    def goal_response_callback(
+        self,
+        item: "QueueItem",
+        action_id: str,
+        future,
+        recovery_suc_type: Optional[str] = None,
+    ) -> None:
         """目标响应回调"""
-        goal_handle = future.result()
+        try:
+            goal_handle = future.result()
+        except Exception as ex:  # noqa: BLE001 - 转成 job 终态失败
+            self.lab_logger().error(
+                f"[Host Node] Goal {item.action_name} ({item.job_id}) response failed: {ex}"
+            )
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info(traceback.format_exc(), False, {}),
+                {},
+            )
+            return
         if not goal_handle.accepted:
             self.lab_logger().warning(f"[Host Node] Goal {item.action_name} ({item.job_id}) rejected")
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info("Goal was rejected", False, {}),
+                {},
+            )
             return
 
         self.lab_logger().info(f"[Host Node] Goal {action_id} ({item.job_id}) accepted")
+        self._publish_job_started(item)
         self._goals[item.job_id] = goal_handle
+        if item.job_id in self._canceled_jobs:
+            # cancel 请求先于 goal 被接受（retry/fallback 在途）：立即补发 ROS 取消，
+            # 终态仍由 get_result_callback 的 STATUS_CANCELED 分支产生一次。
+            self.cancel_goal(item.job_id)
         goal_future = goal_handle.get_result_async()
-        goal_future.add_done_callback(lambda f: self.get_result_callback(item, action_id, f))
+        goal_future.add_done_callback(
+            lambda f: self.get_result_callback(
+                item,
+                action_id,
+                f,
+                recovery_suc_type=recovery_suc_type,
+            )
+        )
         goal_future.result()
+
+    def _publish_job_started(self, item: "QueueItem") -> None:
+        """ROS 接受 Goal 后，通过支持该能力的 Bridge 发送短 started 通知。"""
+
+        for bridge in self.bridges:
+            if hasattr(bridge, "publish_job_started"):
+                bridge.publish_job_started(item)
 
     def feedback_callback(self, item: "QueueItem", action_id: str, feedback_msg) -> None:
         """反馈回调"""
@@ -984,8 +1948,19 @@ class HostNode(BaseROS2DeviceNode):
         for bridge in self.bridges:
             if hasattr(bridge, "publish_job_status"):
                 bridge.publish_job_status(feedback_data, item, "running")
+        self._emit_local_action_event(
+            item,
+            "job_status",
+            self._job_status_event_data(item, "running", feedback_data),
+        )
 
-    def get_result_callback(self, item: "QueueItem", action_id: str, future) -> None:
+    def get_result_callback(
+        self,
+        item: "QueueItem",
+        action_id: str,
+        future,
+        recovery_suc_type: Optional[str] = None,
+    ) -> None:
         """获取结果回调"""
         job_id = item.job_id
 
@@ -1035,34 +2010,39 @@ class HostNode(BaseROS2DeviceNode):
                         status = "failed"
                         return_info = serialize_result_info("缺少return_info", False, result_data)
 
+                if status == "success" and recovery_suc_type:
+                    return_info["suc_type"] = recovery_suc_type
+                    result_data["return_info"] = json.dumps(
+                        return_info,
+                        ensure_ascii=False,
+                    )
+
+            terminal_result_data = (
+                {} if goal_status == GoalStatus.STATUS_CANCELED else result_data
+            )
+            if (
+                status == "failed"
+                and recovery_suc_type is None
+                and self._begin_action_error_decision(
+                    item,
+                    return_info,
+                    terminal_result_data,
+                )
+            ):
+                self.lab_logger().info(
+                    f"[Host Node] Result for {action_id} ({job_id[:8]}): awaiting_error_decision"
+                )
+                return
+
             self.lab_logger().info(f"[Host Node] Result for {action_id} ({job_id[:8]}): {status}")
             if goal_status != GoalStatus.STATUS_CANCELED:
                 self.lab_logger().trace(f"[Host Node] Result data: {result_data}")
-
-            # 清理 _goals 中的记录
-            if job_id in self._goals:
-                del self._goals[job_id]
-                self.lab_logger().trace(f"[Host Node] Removed goal {job_id[:8]} from _goals")
-
-            # 存储结果供 HTTP API 查询
-            try:
-                from unilabos.app.web.controller import store_job_result
-
-                if goal_status == GoalStatus.STATUS_CANCELED:
-                    store_job_result(job_id, status, return_info, {})
-                else:
-                    store_job_result(job_id, status, return_info, result_data)
-            except ImportError:
-                pass  # controller 模块可能未加载
-
-            # 发布状态到桥接器
-            if job_id:
-                for bridge in self.bridges:
-                    if hasattr(bridge, "publish_job_status"):
-                        if goal_status == GoalStatus.STATUS_CANCELED:
-                            bridge.publish_job_status({}, item, status, return_info)
-                        else:
-                            bridge.publish_job_status(result_data, item, status, return_info)
+            self._finish_error_handled_job(
+                item,
+                status,
+                return_info,
+                terminal_result_data,
+            )
 
         except Exception as e:
             self.lab_logger().error(
@@ -1072,16 +2052,12 @@ class HostNode(BaseROS2DeviceNode):
 
             self.lab_logger().error(traceback.format_exc())
 
-            # 清理 _goals 中的记录
-            if job_id in self._goals:
-                del self._goals[job_id]
-
-            # 发布失败状态
-            for bridge in self.bridges:
-                if hasattr(bridge, "publish_job_status"):
-                    bridge.publish_job_status(
-                        {}, item, "failed", serialize_result_info(f"Callback error: {str(e)}", False, {})
-                    )
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info(f"Callback error: {str(e)}", False, {}),
+                {},
+            )
 
     def cancel_goal(self, goal_uuid: str) -> bool:
         """
@@ -1107,6 +2083,84 @@ class HostNode(BaseROS2DeviceNode):
             self.lab_logger().warning(f"[Host Node] Goal {goal_uuid[:8]} not found in _goals, cannot cancel")
             return False
 
+    def cancel_job(self, job_id: str) -> str:
+        """
+        取消一个 Host 管理中的 job（P0-1 取消闭环的 Host 入口）。
+
+        覆盖三种状态：
+          ① 正在等待异常决策：移除 pending、取消 timer，立即产生 canceled 终态；
+          ② 正常运行中（ROS goal 在 ``_goals``）：发起 ROS 取消，
+             终态由 ``get_result_callback`` 的 STATUS_CANCELED 分支产生一次；
+          ③ retry/fallback 在途（goal response 尚未回调）：标记取消，
+             goal 被接受后立即补发 ROS 取消。
+
+        Returns:
+            "canceled": 已同步产生终态；
+            "cancel_requested": 已标记/发起取消，终态由结果回调异步产生一次；
+            "not_found": Host 不认识该 job。
+        """
+        # ① 等待异常决策的 job（不在 _goals 里）
+        pending_to_cancel = None
+        with self._pending_action_error_decisions_lock:
+            for decision_id, pending in list(self._pending_action_error_decisions.items()):
+                if pending.get("job_id") != job_id or pending.get("resolving"):
+                    continue
+                pending["resolving"] = True
+                self._pending_action_error_decisions.pop(decision_id, None)
+                timer = pending.get("timer")
+                if timer is not None:
+                    timer.cancel()
+                pending_to_cancel = pending
+                break
+        if pending_to_cancel is not None:
+            self._canceled_jobs.add(job_id)
+            item = pending_to_cancel["item"]
+            resolved_payload = {
+                "decision_id": pending_to_cancel["decision_id"],
+                "job_id": job_id,
+                "task_id": item.task_id,
+                "device_id": item.device_id,
+                "action_name": item.action_name,
+                "selected_action": "cancel",
+                "reason": "workflow_canceled",
+                "resolved_at": time.time(),
+            }
+            self._emit_local_action_event(item, "job_error_decision_resolved", resolved_payload)
+            if pending_to_cancel.get("decision_target") == ERROR_DECISION_TARGET_BACKEND:
+                for bridge in self.bridges:
+                    publish = getattr(bridge, "publish_job_error_decision_resolved", None)
+                    if callable(publish):
+                        try:
+                            publish(resolved_payload)
+                        except Exception:  # noqa: BLE001
+                            pass
+            self._finish_error_handled_job(
+                item,
+                "failed",
+                serialize_result_info("Job was cancelled", False, {}),
+                pending_to_cancel.get("result_data") or {},
+            )
+            self.lab_logger().info(
+                f"[Host Node] Job {job_id[:8]} cancelled while awaiting error decision"
+            )
+            return "canceled"
+
+        # ② 正常运行中的 ROS goal
+        if job_id in self._goals:
+            self._canceled_jobs.add(job_id)
+            self.cancel_goal(job_id)
+            return "cancel_requested"
+
+        # ③ retry/fallback 已受理但 goal response 尚未回调
+        if job_id in self._error_execution_contexts:
+            self._canceled_jobs.add(job_id)
+            self.lab_logger().info(
+                f"[Host Node] Job {job_id[:8]} cancel deferred until in-flight goal responds"
+            )
+            return "cancel_requested"
+
+        return "not_found"
+
     def _cancel_goal_callback(self, goal_uuid: str, future) -> None:
         """取消目标的回调"""
         try:
@@ -1128,6 +2182,15 @@ class HostNode(BaseROS2DeviceNode):
             status = g.status
             self.lab_logger().debug(f"[Host Node] Goal status for {job_id}: {status}")
             return status
+        with self._pending_action_error_decisions_lock:
+            if any(
+                pending.get("job_id") == job_id
+                for pending in self._pending_action_error_decisions.values()
+            ):
+                return GoalStatus.STATUS_EXECUTING
+        # retry/fallback 已受理但 ROS goal response 尚未回调时，仍保持执行中投影。
+        if job_id in self._error_execution_contexts:
+            return GoalStatus.STATUS_EXECUTING
         self.lab_logger().warning(f"[Host Node] Goal {job_id} not found, status unknown")
         return GoalStatus.STATUS_UNKNOWN
 
@@ -1210,11 +2273,12 @@ class HostNode(BaseROS2DeviceNode):
         # 处理资源添加逻辑
         success = False
         uuid_mapping = {}
-        if len(self.bridges) > 0:
-            from unilabos.app.web.client import HTTPClient, http_client
-
+        resource_bridge = self._bridge_for("resource_tree_add")
+        if resource_bridge is not None:
             resource_start_time = time.time()
-            uuid_mapping = http_client.resource_tree_add(resource_tree_set, mount_uuid, first_add)
+            uuid_mapping = resource_bridge.resource_tree_add(
+                resource_tree_set, mount_uuid, first_add
+            )
             success = True
             resource_end_time = time.time()
             self.lab_logger().info(
@@ -1225,6 +2289,7 @@ class HostNode(BaseROS2DeviceNode):
 
         if success:
             from unilabos.resources.graphio import physical_setup_graph
+            from unilabos.resources.resource_tracker import PLR_CONFIG_ROOT_KEYS, TRACKER_STATE_KEYS
 
             # 将资源添加到本地图中
             for node in resource_tree_set.all_nodes:
@@ -1232,19 +2297,85 @@ class HostNode(BaseROS2DeviceNode):
                 if resource_dict.get("id") not in physical_setup_graph.nodes:
                     physical_setup_graph.add_node(resource_dict["id"], **resource_dict)
                 else:
-                    physical_setup_graph.nodes[resource_dict["id"]]["data"].update(resource_dict.get("data", {}))
+                    graph_node = physical_setup_graph.nodes[resource_dict["id"]]
+                    graph_node["data"].update(resource_dict.get("data", {}))
+                    # 液体状态在根字段（与 dump 形态一致），已存在节点同步刷新，避免与 data 双真相漂移
+                    for state_key in TRACKER_STATE_KEYS:
+                        if resource_dict.get(state_key) is not None:
+                            graph_node["data"].pop(state_key, None)
+                            graph_node[state_key] = resource_dict[state_key]
+                    # sites 走 merge_resource_sites：保留稳定 UUID 与占用状态，只更新固定定义
+                    incoming_sites = resource_dict.get("sites")
+                    if incoming_sites is not None:
+                        graph_node["sites"] = merge_resource_sites(
+                            graph_node.get("sites"), incoming_sites
+                        )
+                    # barcode 等其余从 PLR config 提升后的根字段直接刷新；
+                    # 否则已存在 graph node 会保留旧定义，随后再次序列化丢更新。
+                    for root_key in PLR_CONFIG_ROOT_KEYS:
+                        if root_key == "sites":
+                            continue
+                        if resource_dict.get(root_key) is not None:
+                            graph_node[root_key] = resource_dict[root_key]
+                    for geometry_key in ("position", "pose"):
+                        if resource_dict.get(geometry_key) is not None:
+                            graph_node[geometry_key] = resource_dict[geometry_key]
 
         response.response = _fast_dumps_str(uuid_mapping) if success else "FAILED"
         self.lab_logger().info(f"[Host Node-Resource] Resource tree add completed, success: {success}")
 
+    def _local_resource_nodes(
+        self, uuid: Optional[str] = None, res_id: Optional[str] = None, with_children: bool = True
+    ) -> Optional[List[dict]]:
+        """Host 内存树兼容兜底；未命中返回 None。"""
+        from unilabos.hostlink.resolver import LocalResourceResolver, ResourceNotFound
+
+        if not hasattr(self, "_hostlink_resolver"):
+            self._hostlink_resolver = LocalResourceResolver(lambda: self.resources_config)
+        try:
+            return self._hostlink_resolver.resolve(uuid=uuid, res_id=res_id, with_children=with_children)
+        except ResourceNotFound:
+            return None
+
     async def _resource_tree_action_get_callback(self, data: dict, response: SerialCommand_Response):  # OK
         uuid_list: List[str] = data["data"]
         with_children: bool = data["with_children"]
+
+        # 可切换 HTTP material component 优先；微后端模式通过 localhost HTTP
+        # 与独立 scheduler 进程通信，返回形状仍是旧 ResourceDict 扁平列表。
         from unilabos.app.web.client import http_client
 
-        resource_response = http_client.resource_tree_get(uuid_list, with_children)
-        response.response = json.dumps(resource_response)
-        self.lab_logger().trace(f"[Host Node-Resource] Resource tree get request callback {response.response}")
+        resource_response = http_client.material_query(
+            uuids=uuid_list,
+            with_children=with_children,
+        )
+        if resource_response:
+            response.response = json.dumps(resource_response)
+            self.lab_logger().trace(
+                f"[Host Node-Resource] Resource tree get served by material component "
+                f"({len(resource_response)} nodes)"
+            )
+            return
+
+        # 兼容尚未导入微后端库存的本地配置树。
+        local_nodes: List[dict] = []
+        for res_uuid in uuid_list:
+            nodes = self._local_resource_nodes(uuid=res_uuid, with_children=with_children)
+            if nodes is None:
+                local_nodes = []
+                break
+            local_nodes.extend(nodes)
+        if local_nodes:
+            response.response = json.dumps(local_nodes)
+            self.lab_logger().trace(
+                f"[Host Node-Resource] Resource tree get fell back to host memory "
+                f"({len(local_nodes)} nodes)"
+            )
+            return
+        response.response = "[]"
+        self.lab_logger().trace(
+            f"[Host Node-Resource] Resource tree get request callback {response.response}"
+        )
 
     async def _resource_tree_action_remove_callback(self, data: dict, response: SerialCommand_Response):
         """
@@ -1265,8 +2396,7 @@ class HostNode(BaseROS2DeviceNode):
             f"{len(resource_tree_set.all_nodes)} total nodes"
         )
 
-        from unilabos.app.web.client import http_client
-
+        resource_bridge = self._bridge_for("resource_tree_add")
         uuid_to_trees: Dict[str, List[ResourceTreeInstance]] = collections.defaultdict(list)
         for tree in resource_tree_set.trees:
             uuid_to_trees[tree.root_node.res_content.parent_uuid].append(tree)
@@ -1277,7 +2407,13 @@ class HostNode(BaseROS2DeviceNode):
             self.lab_logger().info(
                 f"[Host Node-Resource] 物料 {[root_node.res_content.id for root_node in new_tree_set.root_nodes]} {uid} 挂载 {trees[0].root_node.res_content.parent_uuid} 请求更新上传"
             )
-            uuid_mapping = http_client.resource_tree_add(new_tree_set, uid, False)
+            if resource_bridge is None:
+                self.lab_logger().warning(
+                    "[Host Node-Resource] 当前 Material Authority 未配置旧资源树写入桥，拒绝隐式上传"
+                )
+                response.response = "FAILED"
+                return
+            uuid_mapping = resource_bridge.resource_tree_add(new_tree_set, uid, False)
             success = bool(uuid_mapping)
             resource_end_time = time.time()
             self.lab_logger().info(
@@ -1346,9 +2482,6 @@ class HostNode(BaseROS2DeviceNode):
         """
         self.lab_logger().trace(f"[Host Node] Node info update request received: {request}")
         try:
-            from unilabos.app.communication import get_communication_client
-            from unilabos.app.web.client import HTTPClient, http_client
-
             info = json.loads(request.command)
             if "SYNC_SLAVE_NODE_INFO" in info:
                 info = info["SYNC_SLAVE_NODE_INFO"]
@@ -1358,12 +2491,32 @@ class HostNode(BaseROS2DeviceNode):
                 self.device_machine_names[edge_device_id] = machine_name
 
                 # 用 registry_name 索引已存储的 registry_config,获取 action_value_mappings
-                if registry_name and registry_name in self._slave_registry_configs:
-                    action_mappings = (
-                        self._slave_registry_configs[registry_name].get("class", {}).get("action_value_mappings", {})
+                if registry_name:
+                    reported_registry = self._slave_registry_configs.get(
+                        registry_name, {}
                     )
+                    action_mappings = (
+                        reported_registry.get("class", {}).get(
+                            "action_value_mappings", {}
+                        )
+                        if isinstance(reported_registry, dict)
+                        else {}
+                    )
+                    local_registry = lab_registry.device_type_registry.get(
+                        registry_name, {}
+                    )
+                    local_mappings = (
+                        local_registry.get("class", {}).get("action_value_mappings", {})
+                        if isinstance(local_registry, dict)
+                        else {}
+                    )
+                    if local_mappings:
+                        action_mappings = local_mappings
                     if action_mappings:
-                        self._action_value_mappings[edge_device_id] = action_mappings
+                        self._register_reported_remote_device(
+                            edge_device_id,
+                            action_mappings,
+                        )
                         self.lab_logger().info(
                             f"[Host Node] Loaded {len(action_mappings)} action mappings "
                             f"for remote device {edge_device_id} (registry: {registry_name})"
@@ -1372,7 +2525,15 @@ class HostNode(BaseROS2DeviceNode):
                 devices_config = info.pop("devices_config")
                 registry_config = info.pop("registry_config")
                 if registry_config:
-                    http_client.resource_registry({"resources": registry_config})
+                    registry_bridge = self._bridge_for("resource_registry")
+                    if registry_bridge is not None:
+                        registry_bridge.resource_registry(
+                            {"resources": registry_config}
+                        )
+                    else:
+                        self.lab_logger().debug(
+                            "[Host Node] 当前 Material Authority 不使用旧 Backend registry 上传"
+                        )
 
                     # 存储 slave 的 registry_config,用于后续 SYNC_SLAVE_NODE_INFO 索引
                     for reg_name, reg_data in registry_config.items():
@@ -1394,6 +2555,18 @@ class HostNode(BaseROS2DeviceNode):
                                     .get("class", {})
                                     .get("action_value_mappings", {})
                                 )
+                                local_registry = lab_registry.device_type_registry.get(
+                                    class_name, {}
+                                )
+                                local_mappings = (
+                                    local_registry.get("class", {}).get(
+                                        "action_value_mappings", {}
+                                    )
+                                    if isinstance(local_registry, dict)
+                                    else {}
+                                )
+                                if local_mappings:
+                                    action_mappings = local_mappings
                                 if action_mappings:
                                     self._action_value_mappings[device_id] = action_mappings
                                     self.lab_logger().info(
@@ -1436,11 +2609,22 @@ class HostNode(BaseROS2DeviceNode):
         resources = [convert_from_ros_msg(resource) for resource in request.resources]
         self.lab_logger().info(f"[Host Node-Resource] Add request received: {len(resources)} resources")
 
-        success = False
-        if len(self.bridges) > 0:  # 边的提交待定
-            from unilabos.app.web.client import HTTPClient, http_client
+        # 在产生后端写入前完成根字段迁移和双向校验，避免远端成功后本地图更新失败。
+        normalized_inputs = copy.deepcopy(resources)
+        for resource in normalized_inputs:
+            if not resource.get("uuid"):
+                message_uuid = (resource.get("data") or {}).get("unilabos_uuid")
+                if message_uuid:
+                    resource["uuid"] = message_uuid
+        normalized_tree = ResourceTreeSet.from_raw_dict_list(normalized_inputs)
+        normalized_resources = [
+            node.res_content.model_dump(by_alias=True) for node in normalized_tree.all_nodes
+        ]
 
-            r = http_client.resource_add(add_schema(resources))
+        success = False
+        resource_bridge = self._bridge_for("resource_add")
+        if resource_bridge is not None:  # 边的提交待定
+            r = resource_bridge.resource_add(add_schema(resources))
             success = bool(r)
 
         response.success = success
@@ -1448,11 +2632,28 @@ class HostNode(BaseROS2DeviceNode):
         if success:
             from unilabos.resources.graphio import physical_setup_graph
 
-            for resource in resources:
+            for resource in normalized_resources:
                 if resource.get("id") not in physical_setup_graph.nodes:
                     physical_setup_graph.add_node(resource["id"], **resource)
                 else:
-                    physical_setup_graph.nodes[resource["id"]]["data"].update(resource["data"])
+                    graph_node = physical_setup_graph.nodes[resource["id"]]
+                    graph_node["data"].update(resource["data"])
+                    for state_key in TRACKER_STATE_KEYS:
+                        if resource.get(state_key) is not None:
+                            graph_node["data"].pop(state_key, None)
+                            graph_node[state_key] = resource[state_key]
+                    legacy_sites = (graph_node.get("config") or {}).pop("sites", None)
+                    current_sites = graph_node.get("sites", legacy_sites)
+                    if resource.get("sites") is not None:
+                        graph_node["sites"] = merge_resource_sites(current_sites, resource["sites"])
+                    for root_key in PLR_CONFIG_ROOT_KEYS:
+                        if root_key == "sites":
+                            continue
+                        if resource.get(root_key) is not None:
+                            graph_node[root_key] = resource[root_key]
+                    for geometry_key in ("position", "pose"):
+                        if resource.get(geometry_key) is not None:
+                            graph_node[geometry_key] = resource[geometry_key]
 
         self.lab_logger().info(f"[Host Node-Resource] Add request completed, success: {success}")
         return response
@@ -1474,16 +2675,34 @@ class HostNode(BaseROS2DeviceNode):
             响应对象，包含查询到的资源
         """
         try:
+            data = json.loads(request.command)
+            req_uuid = data.get("uuid")
+            req_id = data.get("id") if not req_uuid else None
+            if not req_uuid and not req_id:
+                raise ValueError("没有使用正确的物料 id 或 uuid")
+
+            with_children = data.get("with_children", True)
             from unilabos.app.web import http_client
 
-            data = json.loads(request.command)
-            if "uuid" in data and data["uuid"] is not None:
-                http_req = http_client.resource_tree_get([data["uuid"]], data["with_children"])
-            elif "id" in data:
-                http_req = http_client.resource_get(data["id"], data["with_children"])
-            else:
-                raise ValueError("没有使用正确的物料 id 或 uuid")
-            response.response = json.dumps(http_req["data"])
+            remote_nodes = http_client.material_query(
+                uuids=[req_uuid] if req_uuid else None,
+                resource_id=req_id,
+                with_children=with_children,
+            )
+            if remote_nodes:
+                response.response = json.dumps(remote_nodes)
+                return response
+
+            # 兼容尚未导入微后端库存的本地配置树。
+            local_nodes = self._local_resource_nodes(
+                uuid=req_uuid,
+                res_id=req_id,
+                with_children=with_children,
+            )
+            if local_nodes is not None:
+                response.response = json.dumps(local_nodes)
+                return response
+            response.response = "[]"
             return response
         except Exception as e:
             self.lab_logger().error(f"[Host Node-Resource] Error retrieving from bridge: {str(e)}")
@@ -2452,7 +3671,10 @@ class HostNode(BaseROS2DeviceNode):
             return {"success": False, "error": f"Device {device_id} not found"}
 
         if device_id == self.device_id:
-            return {"success": False, "error": "Cannot destroy host_node itself"}
+            return {
+                "success": False,
+                "error": f"Cannot destroy HostNode instance {self.device_id}",
+            }
 
         try:
             namespace = self.devices_names[device_id]

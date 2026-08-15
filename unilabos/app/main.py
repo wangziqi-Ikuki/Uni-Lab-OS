@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
 import networkx as nx
 import yaml
 
@@ -38,7 +38,22 @@ if unilabos_dir not in sys.path:
 
 from unilabos.app.utils import cleanup_for_restart
 from unilabos.utils.banner_print import print_status, print_unilab_banner
-from unilabos.config.config import load_config, BasicConfig, HTTPConfig
+from unilabos.config.config import (
+    BasicConfig,
+    EdgeControlConfig,
+    HTTPConfig,
+    load_config,
+    resolve_host_node_name,
+)
+from unilabos.storage.migrations import (
+    build_store_migration_manifest,
+    validate_store_layout,
+)
+from unilabos.storage.paths import RuntimeStoragePaths
+from unilabos.storage.profiles import (
+    SchedulerAuthorityProfile,
+    select_scheduler_authority_profile,
+)
 
 # Global restart flags (used by ws_client and web/server)
 _restart_requested: bool = False
@@ -60,7 +75,9 @@ def _build_child_argv():
         if arg in ("--auto_restart_count", "--auto-restart-count"):
             skip_next = True
             continue
-        if arg.startswith("--auto_restart_count=") or arg.startswith("--auto-restart-count="):
+        if arg.startswith("--auto_restart_count=") or arg.startswith(
+            "--auto-restart-count="
+        ):
             continue
         result.append(arg)
     return result
@@ -93,7 +110,9 @@ def _run_as_supervisor(max_restarts: int):
             process = subprocess.Popen(child_argv)
             exit_code = process.wait()
         except KeyboardInterrupt:
-            print_status("[Supervisor] Interrupted, terminating child process...", "info")
+            print_status(
+                "[Supervisor] Interrupted, terminating child process...", "info"
+            )
             process.terminate()
             try:
                 process.wait(timeout=10)
@@ -117,7 +136,9 @@ def _run_as_supervisor(max_restarts: int):
             time.sleep(2)
         else:
             if exit_code != 0:
-                print_status(f"[Supervisor] Child exited with code {exit_code}", "warning")
+                print_status(
+                    f"[Supervisor] Child exited with code {exit_code}", "warning"
+                )
             else:
                 print_status("[Supervisor] Child exited normally", "info")
             sys.exit(exit_code)
@@ -130,11 +151,16 @@ def load_config_from_file(config_path):
         if not os.path.exists(config_path):
             print_status(f"配置文件 {config_path} 不存在", "error")
         elif not config_path.endswith(".py"):
-            print_status(f"配置文件 {config_path} 不是Python文件，必须以.py结尾", "error")
+            print_status(
+                f"配置文件 {config_path} 不是Python文件，必须以.py结尾", "error"
+            )
         else:
             load_config(config_path)
     else:
-        print_status(f"启动 UniLab-OS时，配置文件参数未正确传入 --config '{config_path}' 尝试本地配置...", "warning")
+        print_status(
+            f"启动 UniLab-OS时，配置文件参数未正确传入 --config '{config_path}' 尝试本地配置...",
+            "warning",
+        )
         load_config(config_path)
 
 
@@ -196,6 +222,8 @@ def _apply_hostlink_cli(args_dict: Dict[str, Any], *, is_slave: bool) -> None:
 
     ros_domain_id = validate_domain_id(args_dict.get("ros_domain_id"))
     if ros_domain_id is not None:
+        # 写环境变量（本进程 rclpy.init 与子进程/命令行工具生效）；host 同时记入
+        # HostLinkConfig 经握手统一下发全网；slave 连上 host 后以下发值为准。
         HostLinkConfig.ros_domain_id = str(ros_domain_id)
         os.environ["ROS_DOMAIN_ID"] = str(ros_domain_id)
         print_status(f"ROS_DOMAIN_ID = {ros_domain_id}", "info")
@@ -217,9 +245,146 @@ def convert_argv_dashes_to_underscores(args: argparse.ArgumentParser):
     for i, arg in enumerate(sys.argv):
         for option_string in option_strings:
             if arg.startswith(option_string):
-                new_arg = arg[:2] + arg[2 : len(option_string)].replace("-", "_") + arg[len(option_string) :]
+                new_arg = (
+                    arg[:2]
+                    + arg[2 : len(option_string)].replace("-", "_")
+                    + arg[len(option_string) :]
+                )
                 sys.argv[i] = new_arg
                 break
+
+
+def configure_material_startup(args_dict: Dict[str, Any]) -> str:
+    """Apply material CLI overrides and resolve embedded/external host mode."""
+
+    source_arg = args_dict.get("material_source")
+    production_control_enabled = (
+        "edge_control" in (args_dict.get("app_bridges") or [])
+        or args_dict.get("scheduler_authority_profile") == "backend_controlled"
+    )
+    source = (
+        str(
+            source_arg
+            or ("backend" if production_control_enabled else HTTPConfig.material_source)
+            or "microbackend"
+        )
+        .strip()
+        .lower()
+    )
+    aliases = {
+        "edge": "microbackend",
+        "local": "microbackend",
+        "cloud": "backend",
+        "remote": "backend",
+    }
+    source = aliases.get(source, source)
+    if source not in {"microbackend", "backend", "auto"}:
+        raise ValueError("material source must be microbackend, backend, or auto")
+    HTTPConfig.material_source = source
+
+    address_arg = args_dict.get("material_microbackend_addr")
+    if address_arg is not None:
+        HTTPConfig.material_microbackend_addr = str(address_arg).strip()
+    address = str(HTTPConfig.material_microbackend_addr or "").strip()
+
+    explicit_mode = args_dict.get("material_service_mode")
+    mode = str(explicit_mode or ("external" if address else "embedded"))
+    if mode == "external":
+        HTTPConfig.material_microbackend_addr = (
+            address or "http://127.0.0.1:8092/api/v1"
+        )
+    else:
+        # Embedded always resolves to this host's BasicConfig.port.  Clearing a
+        # stale external address prevents accidentally bypassing the host DB.
+        HTTPConfig.material_microbackend_addr = ""
+    args_dict["_material_service_mode"] = mode
+    return mode
+
+
+def configure_runtime_storage(
+    args_dict: Dict[str, Any],
+    *,
+    working_dir: str | os.PathLike[str],
+) -> tuple[RuntimeStoragePaths, SchedulerAuthorityProfile]:
+    """解析唯一四库路径与调度权威运行模式。
+
+    ``args_dict`` 是已解析的启动参数，``working_dir`` 是本次进程的数据根；
+    返回统一路径对象和唯一权威模式，并把同一对象发布给各组合根。路径职责
+    冲突或双调度权威时在任何存储打开前失败关闭。
+    """
+
+    config: Dict[str, Any] = dict(args_dict)
+    config["working_dir"] = working_dir
+    paths = RuntimeStoragePaths.resolve(config)
+    validate_store_layout(build_store_migration_manifest(paths))
+    profile = select_scheduler_authority_profile(
+        args_dict.get("scheduler_authority_profile"),
+        edge_control_enabled="edge_control" in (args_dict.get("app_bridges") or []),
+    )
+    BasicConfig.runtime_storage_paths = paths
+    BasicConfig.scheduler_authority_profile = profile.value
+    EdgeControlConfig.state_db = str(paths.edge_control_db)
+    return paths, profile
+
+
+def should_start_embedded_material_service(
+    args_dict: Dict[str, Any], *, is_host_mode: bool
+) -> bool:
+    """Only a Host using the local material source may own the SQLite DB."""
+
+    return (
+        is_host_mode
+        and HTTPConfig.material_source in {"microbackend", "auto"}
+        and args_dict.get("_material_service_mode") == "embedded"
+    )
+
+
+def should_start_edge_scheduler(
+    args_dict: Dict[str, Any], *, is_host_mode: bool
+) -> bool:
+    """独立运行默认启用微后端；生产控制面启用时由云端负责调度。"""
+
+    production_control_enabled = (
+        "edge_control" in (args_dict.get("app_bridges") or [])
+        or args_dict.get("scheduler_authority_profile") == "backend_controlled"
+    )
+    return (
+        is_host_mode
+        and bool(args_dict.get("edge_scheduler", True))
+        and not production_control_enabled
+    )
+
+
+def should_attach_legacy_http_bridge(args_dict: Dict[str, Any]) -> bool:
+    """Attach legacy material writes only when Backend owns the material API.
+
+    ``fastapi`` merely enables the local web bridge; it must not imply that
+    HostNode may upload its startup graph to ``HTTPConfig.remote_addr``.  The
+    microbackend/auto modes have a different write authority and therefore do
+    not receive the legacy Backend client as a ROS bridge.
+    """
+
+    return (
+        "fastapi" in (args_dict.get("app_bridges") or [])
+        and "edge_control" not in (args_dict.get("app_bridges") or [])
+        and HTTPConfig.material_source == "backend"
+    )
+
+
+def should_request_remote_startup(
+    *,
+    startup_json: Optional[Dict[str, Any]],
+    graph_file_path: Optional[str],
+    material_source: Optional[str] = None,
+) -> bool:
+    """Fetch the legacy startup graph only for an explicit Backend authority."""
+
+    source = str(material_source or HTTPConfig.material_source or "").strip().lower()
+    return (
+        startup_json is None
+        and graph_file_path is None
+        and source == "backend"
+    )
 
 
 def parse_args():
@@ -228,7 +393,9 @@ def parse_args():
     subparsers = parser.add_subparsers(title="Valid subcommands", dest="command")
 
     parser.add_argument("-g", "--graph", help="Physical setup graph file path.")
-    parser.add_argument("-c", "--controllers", default=None, help="Controllers config file path.")
+    parser.add_argument(
+        "-c", "--controllers", default=None, help="Controllers config file path."
+    )
     parser.add_argument(
         "--registry_path",
         type=str,
@@ -249,22 +416,135 @@ def parse_args():
         default=None,
         help="Path to the working directory",
     )
+    from unilabos.app.backend import BACKEND_NAMES, backend_cli_value
+
     parser.add_argument(
         "--backend",
-        choices=["ros", "dora", "simple", "automancer"],
-        default="ros",
-        help="Choose the backend to run with: 'ros', 'dora', 'simple', or 'automancer'.",
+        type=backend_cli_value,
+        choices=BACKEND_NAMES,
+        default="ros2",
+        metavar="{basic,hostlink,ros2,dora}",
+        help=(
+            "Runtime backend: basic (in-process), hostlink (distributed, no "
+            "ROS), ros2 (default), or dora. "
+            "Legacy aliases 'simple' and 'ros' remain accepted."
+        ),
     )
     parser.add_argument(
         "--app_bridges",
-        nargs="+",
-        default=["websocket", "fastapi"],
-        help="Bridges to connect to. Now support 'websocket' and 'fastapi'.",
+        nargs="*",
+        default=None,
+        help=(
+            "Application bridges: websocket (legacy), edge_control (production), fastapi. "
+            "Defaults are backend-specific: ros2 enables websocket and fastapi; "
+            "basic/hostlink/dora enable none. Pass the flag with no values to "
+            "disable all bridges explicitly."
+        ),
+    )
+    parser.add_argument(
+        "--material_source",
+        choices=["microbackend", "backend", "auto"],
+        default=None,
+        help="Host material query source. Default: microbackend; auto falls back "
+        "to the formal backend on a local miss. Ignored by slaves, which use HostLink.",
+    )
+    parser.add_argument(
+        "--material_service_mode",
+        choices=["embedded", "external"],
+        default=None,
+        help="Host material service mode. embedded starts the inventory DB in this "
+        "UniLabOS host (default); external connects to a separate microbackend process.",
+    )
+    parser.add_argument(
+        "--material_microbackend_addr",
+        type=str,
+        default=None,
+        help="External material microbackend API base. With external mode, defaults "
+        "to http://127.0.0.1:8092/api/v1.",
+    )
+    scheduler_group = parser.add_mutually_exclusive_group()
+    scheduler_group.add_argument(
+        "--edge_scheduler",
+        dest="edge_scheduler",
+        action="store_true",
+        default=True,
+        help="Enable the host Edge workflow scheduler (default).",
+    )
+    scheduler_group.add_argument(
+        "--no_edge_scheduler",
+        dest="edge_scheduler",
+        action="store_false",
+        help="Disable the host Edge scheduler and its device-state/workflow-history stores.",
+    )
+    parser.add_argument(
+        "--scheduler_authority_profile",
+        choices=[item.value for item in SchedulerAuthorityProfile],
+        default="",
+        help=(
+            "Scheduler authority profile: local_scheduler, backend_controlled, "
+            "or offline_recovery. Empty derives deterministically from edge_control."
+        ),
+    )
+    parser.add_argument(
+        "--edge_scheduler_ordering_url",
+        type=str,
+        default="",
+        help="uni-lab-scheduler base url for task ordering (e.g. http://127.0.0.1:8090); "
+        "empty = local stable ordering.",
+    )
+    parser.add_argument(
+        "--edge_inventory_db",
+        "--material_db",
+        dest="edge_inventory_db",
+        type=str,
+        default="~/.unilabos/inventory.db",
+        help="Host-only SQLite path for the edge-authoritative material store "
+        "(default: ~/.unilabos/inventory.db). Slaves never open this file.",
+    )
+    parser.add_argument(
+        "--edge_device_state_db",
+        "--device_state_db",
+        dest="edge_device_state_db",
+        type=str,
+        default="~/.unilabos/device_state.db",
+        help="Host scheduler device-state SQLite path (default: "
+        "~/.unilabos/device_state.db; 'off' disables persistence).",
+    )
+    parser.add_argument(
+        "--edge_workflow_history_db",
+        "--workflow_history_db",
+        dest="edge_workflow_history_db",
+        type=str,
+        default="~/.unilabos/workflow_history.db",
+        help="Host scheduler workflow-history SQLite path (default: "
+        "~/.unilabos/workflow_history.db; 'off' disables persistence).",
     )
     parser.add_argument(
         "--is_slave",
+        "--is-slave",
+        dest="is_slave",
         action="store_true",
         help="Run the backend as slave node (without host privileges).",
+    )
+    parser.add_argument(
+        "--host_node_name",
+        "--host-node-name",
+        "--host_node_id",
+        "--host-node-id",
+        dest="host_node_name",
+        type=str,
+        default=None,
+        help="Rename the HostNode runtime instance (default: host_node). This controls "
+        "the resource root id/name and /devices/<name>/... ROS namespace; the registry "
+        "device type remains host_node.",
+    )
+    parser.add_argument(
+        "--hostlink_addr",
+        type=str,
+        default="",
+        help="HostLink TCP channel address. Slave: Host microbackend 'ip[:port]' to join the "
+        "network; Host: 'bind[:port]' to listen on (default 0.0.0.0:7302). "
+        "Material queries and ROS discovery assist go through this channel.",
     )
     parser.add_argument(
         "--host_node_ip",
@@ -272,8 +552,8 @@ def parse_args():
         dest="host_node_ip",
         default="",
         help=(
-            "Slave 连接的 HostNode IP/主机名，可兼容写成 ip:port；"
-            "建议端口单独使用 --hostlink-port。"
+            "Slave 连接的 HostNode IP/主机名，可兼容写成 ip:port（等价于 "
+            "--hostlink_addr）；建议端口单独使用 --hostlink-port。"
         ),
     )
     parser.add_argument(
@@ -303,7 +583,10 @@ def parse_args():
         "--disable-hostlink",
         dest="disable_hostlink",
         action="store_true",
-        help="关闭 HostLink；ROS2 使用原有发现和注册流程。",
+        help=(
+            "关闭 HostLink；ROS2 使用原有发现和注册流程。"
+            "不能与 --backend hostlink 同时使用。"
+        ),
     )
     parser.add_argument(
         "--hostlink_heartbeat_interval",
@@ -343,9 +626,9 @@ def parse_args():
         dest="ros_domain_id",
         type=int,
         default=None,
-        help=(
-            "ROS2 domain id（0-232）；Host 下发给 Slave，Slave 本地值仅作连接前兜底。"
-        ),
+        help="ROS_DOMAIN_ID for this process. Host: also advertised to slaves via "
+        "HostLink handshake (network-wide domain). Slave: local fallback only — "
+            "the value downloaded from host wins once connected.",
     )
     parser.add_argument(
         "--ros_discovery_range",
@@ -363,29 +646,38 @@ def parse_args():
         help="Host 发布的 ROS_STATIC_PEERS，多个地址用分号分隔。",
     )
     parser.add_argument(
-        "--ros_discovery_server",
-        "--ros-discovery-server",
-        dest="ros_discovery_server",
-        default=None,
-        help=(
-            "外部 Fast DDS Discovery Server 的 host:port；off 表示清除。"
-            "本切片不会自动启动 Discovery Server 进程。"
-        ),
-    )
-    parser.add_argument(
         "--no_ros_assist",
         "--no-ros-assist",
         dest="no_ros_assist",
         action="store_true",
-        help="保留 HostLink 设备发现和心跳，但不应用 Host 下发的 ROS2 环境。",
+        help=(
+            "ROS2 backend：保留 HostLink 设备发现和心跳，"
+            "但不应用 Host 下发的 ROS2 环境。"
+        ),
+    )
+    parser.add_argument(
+        "--ros_discovery_port",
+        type=int,
+        default=None,
+        help="UDP port for the Host-managed Fast DDS discovery server. Default 0 "
+        "reuses the HostLink numeric port (TCP and UDP do not conflict).",
+    )
+    parser.add_argument(
+        "--ros_discovery_server",
+        "--ros-discovery-server",
+        dest="ros_discovery_server",
+        type=str,
+        default=None,
+        help="Use an external Fast DDS discovery server (ip:port), or 'off' to "
+        "disable the Host-managed directed discovery server.",
     )
     parser.add_argument(
         "--slave_no_host",
+        "--slave-no-host",
+        dest="slave_no_host",
         action="store_true",
-        help=(
-            "允许 Slave 在 HostLink/Host ROS 服务离线时启动；"
-            "控制通道仍会在后台重连。"
-        ),
+        help="Allow an intentional offline Slave start without waiting for Host. "
+        "HostLink continues reconnecting in the background and local ROS config is used.",
     )
     parser.add_argument(
         "--upload_registry",
@@ -420,10 +712,7 @@ def parse_args():
         "--disable-browser",
         dest="disable_browser",
         action="store_true",
-        help=(
-            "仅禁止启动时自动打开浏览器；管理端 HTTP/Web 服务仍会在 "
-            "--port-management 指定的端口启动。"
-        ),
+        help="Disable opening information page on startup",
     )
     parser.add_argument(
         "--2d_vis",
@@ -462,6 +751,36 @@ def parse_args():
             "Schedule WebSocket address. If empty, derived from --addr: "
             "port +1 when --addr has a port, otherwise the same host is used."
         ),
+    )
+    parser.add_argument(
+        "--edge_api_key",
+        type=str,
+        default="",
+        help="Shared EDGE_API_KEY used by the production Edge control/data planes.",
+    )
+    parser.add_argument(
+        "--edge_key",
+        type=str,
+        default="",
+        help="Stable Edge registration key; defaults to the machine name.",
+    )
+    parser.add_argument(
+        "--edge_instance_uuid",
+        type=str,
+        default="",
+        help="Optional stable Edge instance UUID; generated in edge_state_db when empty.",
+    )
+    parser.add_argument(
+        "--edge_capability_revision",
+        type=str,
+        default="",
+        help="Edge capability revision sent during production registration.",
+    )
+    parser.add_argument(
+        "--edge_state_db",
+        type=str,
+        default="",
+        help="SQLite path for durable production Command, Job, and Event Outbox state.",
     )
     parser.add_argument(
         "--skip_env_check",
@@ -515,6 +834,22 @@ def parse_args():
         default=500,
         help="Maximum number of automatic restarts in restart mode (default: 500)",
     )
+    subparsers.add_parser(
+        "template-sync",
+        aliases=["template_sync"],
+        help="Collect the complete Edge Registry and transactionally sync templates",
+    )
+    instance_sync_parser = subparsers.add_parser(
+        "instance-sync",
+        aliases=["instance_sync"],
+        help="Create missing backend material instances from an Edge device graph",
+    )
+    instance_sync_parser.add_argument(
+        "--check_only",
+        dest="instance_check_only",
+        action="store_true",
+        help="Only verify that every graph node has a matching backend instance",
+    )
     # workflow upload subcommand
     workflow_parser = subparsers.add_parser(
         "workflow_upload",
@@ -553,6 +888,82 @@ def parse_args():
         type=str,
         default="",
         help="Workflow description, used when publishing the workflow",
+    )
+
+    # doctor subcommand: host-slave 组网分层诊断（TCP 探测 / talker / listener / 假设备）
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Network diagnostics: TCP probe, ROS talker/listener pair, fake device",
+    )
+    doctor_sub = doctor_parser.add_subparsers(
+        title="doctor subcommands", dest="doctor_command"
+    )
+
+    def _add_doctor_common(sub_parser):
+        sub_parser.add_argument(
+            "--hostlink_addr",
+            type=str,
+            default="",
+            help="Host ip[:port] — TCP probe target, also fetches ROS network info via handshake",
+        )
+        sub_parser.add_argument(
+            "--peer",
+            type=str,
+            default="",
+            help="Peer ip list (comma separated) for unicast-only diagnosis "
+            "(sets ROS_STATIC_PEERS; defaults discovery to OFF)",
+        )
+        sub_parser.add_argument(
+            "--ros_domain_id", type=int, default=None, help="ROS domain id override"
+        )
+        sub_parser.add_argument(
+            "--discovery",
+            type=str,
+            default="",
+            choices=["", "OFF", "LOCALHOST", "SUBNET"],
+            help="ROS_AUTOMATIC_DISCOVERY_RANGE (default: OFF when --peer given)",
+        )
+        sub_parser.add_argument(
+            "--topic", type=str, default="/unilab_doctor", help="Probe topic"
+        )
+        sub_parser.add_argument(
+            "--rate", type=float, default=1.0, help="Publish rate Hz"
+        )
+        sub_parser.add_argument(
+            "--duration",
+            type=float,
+            default=0.0,
+            help="Seconds to run, 0 = until Ctrl-C",
+        )
+
+    doctor_net = doctor_sub.add_parser(
+        "net", help="Layer 1: TCP channel probe (no ROS needed)"
+    )
+    _add_doctor_common(doctor_net)
+    doctor_net.add_argument("--count", type=int, default=5, help="Ping count")
+    doctor_talker = doctor_sub.add_parser(
+        "talker", help="Layer 2: publish probe messages"
+    )
+    _add_doctor_common(doctor_talker)
+    doctor_listener = doctor_sub.add_parser(
+        "listener", help="Layer 2: receive probes, report loss/latency"
+    )
+    _add_doctor_common(doctor_listener)
+    doctor_listener.add_argument(
+        "--quiet", action="store_true", help="Only print final summary"
+    )
+    doctor_fake = doctor_sub.add_parser(
+        "fake-device",
+        help="Fake device: probe as a device + check host service visibility",
+    )
+    _add_doctor_common(doctor_fake)
+    doctor_fake.add_argument(
+        "--device_id", type=str, default="", help="Fake device id (default random)"
+    )
+    doctor_fake.add_argument(
+        "--no_service_check",
+        action="store_true",
+        help="Skip host registration service visibility check",
     )
 
     # package subcommand: 社区设备包 inspect / upload
@@ -635,12 +1046,16 @@ def parse_args():
 
     # config show: 查看当前会话配置
     config_parser = subparsers.add_parser("config", help="Show session configuration")
-    config_subparsers = config_parser.add_subparsers(title="config subcommands", dest="config_command")
+    config_subparsers = config_parser.add_subparsers(
+        title="config subcommands", dest="config_command"
+    )
     config_subparsers.add_parser("show", help="Show current session configuration")
 
     # lab 命令组
     lab_grp_parser = subparsers.add_parser("lab", help="Laboratory management")
-    lab_grp_subparsers = lab_grp_parser.add_subparsers(title="lab subcommands", dest="lab_command")
+    lab_grp_subparsers = lab_grp_parser.add_subparsers(
+        title="lab subcommands", dest="lab_command"
+    )
     lab_list_parser = lab_grp_subparsers.add_parser("list", help="List laboratories")
     lab_list_parser.add_argument("--page", type=int, default=1, help="Page number")
     lab_list_parser.add_argument("--page_size", type=int, default=20, help="Page size")
@@ -650,10 +1065,17 @@ def parse_args():
     material_grp_subparsers = material_grp_parser.add_subparsers(
         title="material subcommands", dest="material_command"
     )
-    material_list_parser = material_grp_subparsers.add_parser("list", help="List materials in a lab")
-    material_list_parser.add_argument("--lab_uuid", type=str, required=True, help="Lab UUID")
+    material_list_parser = material_grp_subparsers.add_parser(
+        "list", help="List materials in a lab"
+    )
     material_list_parser.add_argument(
-        "--with_children", action="store_true", default=False, help="Include child resources"
+        "--lab_uuid", type=str, required=True, help="Lab UUID"
+    )
+    material_list_parser.add_argument(
+        "--with_children",
+        action="store_true",
+        default=False,
+        help="Include child resources",
     )
 
     # workflow 命令组
@@ -661,12 +1083,24 @@ def parse_args():
     workflow_grp_subparsers = workflow_grp_parser.add_subparsers(
         title="workflow subcommands", dest="workflow_command"
     )
-    wf_upload_parser = workflow_grp_subparsers.add_parser("upload", help="Upload workflow file")
-    wf_upload_parser.add_argument("-f", "--workflow_file", type=str, required=True, help="Workflow file (JSON)")
-    wf_upload_parser.add_argument("-n", "--workflow_name", type=str, default=None, help="Workflow name")
-    wf_upload_parser.add_argument("--tags", type=str, nargs="*", default=[], help="Tags (space-separated)")
-    wf_upload_parser.add_argument("--published", action="store_true", default=False, help="Publish after upload")
-    wf_upload_parser.add_argument("--description", type=str, default="", help="Workflow description")
+    wf_upload_parser = workflow_grp_subparsers.add_parser(
+        "upload", help="Upload workflow file"
+    )
+    wf_upload_parser.add_argument(
+        "-f", "--workflow_file", type=str, required=True, help="Workflow file (JSON)"
+    )
+    wf_upload_parser.add_argument(
+        "-n", "--workflow_name", type=str, default=None, help="Workflow name"
+    )
+    wf_upload_parser.add_argument(
+        "--tags", type=str, nargs="*", default=[], help="Tags (space-separated)"
+    )
+    wf_upload_parser.add_argument(
+        "--published", action="store_true", default=False, help="Publish after upload"
+    )
+    wf_upload_parser.add_argument(
+        "--description", type=str, default="", help="Workflow description"
+    )
 
     return parser
 
@@ -684,7 +1118,11 @@ def _resolve_graph_file_path(file_path: str | None) -> str | None:
 
 
 def _load_graph_json_preview(file_path: str | None) -> Dict[str, Any] | None:
-    if not file_path or not file_path.endswith(".json") or not os.path.isfile(file_path):
+    if (
+        not file_path
+        or not file_path.endswith(".json")
+        or not os.path.isfile(file_path)
+    ):
         return None
     try:
         with open(file_path, encoding="utf-8") as f:
@@ -702,9 +1140,40 @@ def main():
     args = parser.parse_args()
     args_dict = vars(args)
 
+    from unilabos.app.backend import (
+        BackendConfigurationError,
+        resolve_backend_selection,
+    )
+
+    try:
+        backend_selection = resolve_backend_selection(
+            args_dict["backend"],
+            args_dict.get("app_bridges"),
+            is_slave=args_dict.get("is_slave", False),
+            visual=args_dict.get("visual", "disable"),
+        )
+    except BackendConfigurationError as exc:
+        parser.error(str(exc))
+    args_dict["backend"] = backend_selection.name
+    args_dict["app_bridges"] = list(backend_selection.app_bridges)
+
+    # doctor 子命令：组网诊断，不加载完整环境（net 甚至不 import rclpy），提前处理并退出
+    if args_dict.get("command") == "doctor":
+        from unilabos.hostlink.doctor import run_doctor
+
+        sys.exit(run_doctor(args_dict))
+
     # 处理 HTTP 客户端子命令（login, logout, whoami, config, lab, material, workflow）
     # 这些命令不需要加载完整的 UniLab-OS 环境，提前处理并退出
-    http_client_commands = ["login", "logout", "whoami", "config", "lab", "material", "workflow"]
+    http_client_commands = [
+        "login",
+        "logout",
+        "whoami",
+        "config",
+        "lab",
+        "material",
+        "workflow",
+    ]
     if args_dict.get("command") in http_client_commands:
         from unilabos.client import (
             SessionManager,
@@ -799,7 +1268,10 @@ def main():
     check_mode = args_dict.get("check_mode", False)
 
     if not skip_env_check:
-        from unilabos.utils.environment_check import check_environment, check_device_package_requirements
+        from unilabos.utils.environment_check import (
+            check_environment,
+            check_device_package_requirements,
+        )
 
         if not check_environment(auto_install=True):
             print_status("环境检查失败，程序退出", "error")
@@ -859,13 +1331,23 @@ def main():
             config_path = candidate
             print_status(f"发现本地配置文件: {config_path}", "info")
         else:
-            print_status(f"未指定config路径，可通过 --config 传入 local_config.py 文件路径", "info")
-            print_status(f"您是否为第一次使用？并将当前路径 {working_dir} 作为工作目录？ (Y/n)", "info")
+            print_status(
+                f"未指定config路径，可通过 --config 传入 local_config.py 文件路径",
+                "info",
+            )
+            print_status(
+                f"您是否为第一次使用？并将当前路径 {working_dir} 作为工作目录？ (Y/n)",
+                "info",
+            )
             if check_mode or input() != "n":
                 os.makedirs(working_dir, exist_ok=True)
                 config_path = os.path.join(working_dir, "local_config.py")
                 shutil.copy(
-                    os.path.join(os.path.dirname(os.path.dirname(__file__)), "config", "example_config.py"),
+                    os.path.join(
+                        os.path.dirname(os.path.dirname(__file__)),
+                        "config",
+                        "example_config.py",
+                    ),
                     config_path,
                 )
                 print_status(f"已创建 local_config.py 路径： {config_path}", "info")
@@ -882,14 +1364,23 @@ def main():
 
     if hasattr(BasicConfig, "log_level"):
         logger.info(f"Log level set to '{BasicConfig.log_level}' from config file.")
-    file_path = configure_logger(loglevel=BasicConfig.log_level, working_dir=working_dir)
+    file_path = configure_logger(
+        loglevel=BasicConfig.log_level, working_dir=working_dir
+    )
     if file_path is not None:
         logger.info(f"[LOG_FILE] {file_path}")
 
     # 为服务端通信(WebSocket)配置独立日志，避免与主日志混在一起，便于排查通信机制
-    comm_log_path = configure_comm_logger(loglevel=BasicConfig.log_level, working_dir=working_dir)
+    comm_log_path = configure_comm_logger(
+        loglevel=BasicConfig.log_level, working_dir=working_dir
+    )
     if comm_log_path is not None:
         logger.info(f"[COMM_LOG_FILE] {comm_log_path}")
+
+    # 配置完成后再初始化可选 OTel，避免默认配置在 env/file 覆盖前抢先生效。
+    from unilabos.utils.tracing import initialize_tracing
+
+    initialize_tracing()
 
     if args.addr != parser.get_default("addr"):
         if args.addr == "test":
@@ -909,6 +1400,19 @@ def main():
         HTTPConfig.schedule_addr = args_dict["schedule_addr"]
         print_status(f"使用独立 schedule 地址: {HTTPConfig.schedule_addr}", "info")
 
+    if args_dict.get("edge_api_key", ""):
+        EdgeControlConfig.api_key = args_dict["edge_api_key"]
+    if args_dict.get("edge_key", ""):
+        EdgeControlConfig.edge_key = args_dict["edge_key"]
+    if args_dict.get("edge_instance_uuid", ""):
+        EdgeControlConfig.instance_uuid = args_dict["edge_instance_uuid"]
+    if args_dict.get("edge_capability_revision", ""):
+        EdgeControlConfig.capability_revision = args_dict[
+            "edge_capability_revision"
+        ]
+    if args_dict.get("edge_state_db", ""):
+        EdgeControlConfig.state_db = args_dict["edge_state_db"]
+
     # 设置BasicConfig参数
     if args_dict.get("ak", ""):
         BasicConfig.ak = args_dict.get("ak", "")
@@ -917,6 +1421,99 @@ def main():
         BasicConfig.sk = args_dict.get("sk", "")
         print_status("传入了sk参数，优先采用传入参数！", "info")
     BasicConfig.working_dir = working_dir
+    BasicConfig.extra_resource = bool(args_dict.get("extra_resource", False))
+
+    if args_dict.get("command") in ("template-sync", "template_sync"):
+        from unilabos.app.template_sync import (
+            TemplateSyncError,
+            run_template_sync_command,
+        )
+
+        try:
+            report = run_template_sync_command(
+                args_dict,
+                backend_address=HTTPConfig.remote_addr,
+            )
+        except TemplateSyncError as exc:
+            print_status(f"模板同步失败: {exc}", "error")
+            return 1
+        print_status(
+            "模板同步完成: "
+            f"{report.device_count} 个设备模板，"
+            f"{report.resource_count} 个器材模板",
+            "info",
+        )
+        return 0
+
+    if args_dict.get("command") in ("instance-sync", "instance_sync"):
+        from unilabos.app.instance_sync import (
+            InstanceSyncError,
+            run_instance_sync_command,
+        )
+
+        try:
+            report = run_instance_sync_command(
+                args_dict,
+                backend_address=HTTPConfig.remote_addr,
+            )
+        except InstanceSyncError as exc:
+            print_status(f"资源实例初始化失败: {exc}", "error")
+            return 1
+        print_status(
+            (
+                "资源实例启动检查完成: "
+                if args_dict.get("instance_check_only", False)
+                else "资源实例初始化完成: "
+            )
+            + f"新建 {report.created_count} 个，复用 {report.existing_count} 个",
+            "info",
+        )
+        return 0
+
+    # Material client derives its embedded URL from the host web port, so
+    # resolve host/slave role and port before any optional startup query.
+    BasicConfig.port = (
+        args_dict["port_management"]
+        if args_dict.get("port_management")
+        else BasicConfig.port
+    )
+    BasicConfig.is_host_mode = not args_dict.get("is_slave", False)
+    try:
+        BasicConfig.host_node_name = resolve_host_node_name(
+            args_dict.get("host_node_name")
+        )
+    except ValueError as exc:
+        print_status(f"HostNode 启动参数错误: {exc}", "error")
+        os._exit(2)
+    # 将配置文件/env 解析出的最终值回填 composition root，确保 backend
+    # 线程与启动前的资源查询使用同一个实例身份。
+    args_dict["host_node_name"] = BasicConfig.host_node_name
+    if BasicConfig.is_host_mode:
+        print_status(
+            f"HostNode 运行时实例名: {BasicConfig.host_node_name}", "info"
+        )
+    try:
+        runtime_storage_paths, _authority_profile = configure_runtime_storage(
+            args_dict,
+            working_dir=working_dir,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print_status(f"运行时存储或调度权威配置错误: {exc}", "error")
+        os._exit(2)
+    try:
+        material_service_mode = configure_material_startup(args_dict)
+    except ValueError as exc:
+        print_status(f"物料服务启动参数错误: {exc}", "error")
+        os._exit(2)
+    if BasicConfig.is_host_mode:
+        print_status(
+            f"物料查询来源: {HTTPConfig.material_source}; host 服务模式: {material_service_mode}",
+            "info",
+        )
+    else:
+        print_status(
+            "Slave 不启动物料数据库，物料查询仅通过 HostLink 访问 Host", "info"
+        )
 
     # package 子命令：在配置/鉴权就绪后尽早处理，不进入设备 bootstrap
     if args_dict.get("command") in ("package", "pkg"):
@@ -939,31 +1536,21 @@ def main():
 
     workflow_upload = args_dict.get("command") in ("workflow_upload", "wf")
 
-    # HostLink is a ROS-only control channel in this slice.  It exchanges the
-    # ROS domain/discovery policy and Slave device IDs; normal device actions,
-    # resources and backend APIs keep their existing transports.
-    is_slave = bool(args_dict.get("is_slave", False))
-    _apply_hostlink_cli(args_dict, is_slave=is_slave)
-
     # 使用远程资源启动
     if not workflow_upload and args_dict["use_remote_resource"]:
         print_status("使用远程资源启动", "info")
         from unilabos.app.web import http_client
 
-        res = http_client.resource_get("host_node", False)
+        res = http_client.resource_get(BasicConfig.host_node_name, False)
         if str(res.get("code", 0)) == "0" and len(res.get("data", [])) > 0:
             print_status("远程资源已存在，使用云端物料！", "info")
             args_dict["graph"] = None
         else:
             print_status("远程资源不存在，本地将进行首次上报！", "info")
 
-    BasicConfig.port = (
-        args_dict["port_management"]
-        if args_dict["port_management"] is not None
-        else BasicConfig.port
+    BasicConfig.disable_browser = (
+        args_dict["disable_browser"] or BasicConfig.disable_browser
     )
-    BasicConfig.disable_browser = args_dict["disable_browser"] or BasicConfig.disable_browser
-    BasicConfig.is_host_mode = not is_slave
     BasicConfig.slave_no_host = args_dict.get("slave_no_host", False)
     BasicConfig.upload_registry = args_dict.get("upload_registry", False)
     BasicConfig.no_update_feedback = args_dict.get("no_update_feedback", False)
@@ -973,9 +1560,49 @@ def main():
     BasicConfig.extra_resource = args_dict.get("extra_resource", False)
     if BasicConfig.extra_resource:
         print_status("启用额外资源加载：将加载lab_开头的labware资源定义", "info")
-    BasicConfig.communication_protocol = "websocket"
+    BasicConfig.backend = args_dict["backend"]
+    BasicConfig.app_bridges = tuple(args_dict["app_bridges"])
+    BasicConfig.communication_protocol = (
+        "websocket" if "websocket" in BasicConfig.app_bridges else ""
+    )
+    # HostLink：--hostlink_addr "addr[:port]"；slave 填 host 地址，host 填监听地址
+    hostlink_addr = (args_dict.get("hostlink_addr") or "").strip()
+    if hostlink_addr:
+        from unilabos.config.config import HostLinkConfig
+
+        addr, _, port_text = hostlink_addr.partition(":")
+        if port_text.strip().isdigit():
+            HostLinkConfig.port = int(port_text)
+        if BasicConfig.is_host_mode:
+            HostLinkConfig.bind = addr or HostLinkConfig.bind
+        else:
+            HostLinkConfig.host = addr or HostLinkConfig.host
+    ros_discovery_port = args_dict.get("ros_discovery_port")
+    if ros_discovery_port is not None:
+        if not 0 <= int(ros_discovery_port) <= 65535:
+            raise ValueError("--ros_discovery_port must be between 0 and 65535")
+        from unilabos.config.config import HostLinkConfig
+
+        HostLinkConfig.ros_discovery_port = int(ros_discovery_port)
+    # 其余 HostLink / ROS 组网 CLI 覆盖统一在此应用（含 --host_node_ip、
+    # --hostlink_port/bind/advertise、超时、--ros_domain_id、发现范围/静态对端等）
+    _apply_hostlink_cli(args_dict, is_slave=not BasicConfig.is_host_mode)
+    # ROS2 backend 用 HostLink 辅助发现；hostlink backend 则在同一 TCP 长连接上
+    # 直接同步设备描述/状态和执行设备动作，不导入 ROS。
+    if args_dict["backend"] == "hostlink":
+        from unilabos.config.config import HostLinkConfig
+
+        if not HostLinkConfig.enable:
+            parser.error("--backend hostlink 不能与 --disable_hostlink 同时使用")
+        if not BasicConfig.is_host_mode and not str(HostLinkConfig.host or "").strip():
+            parser.error(
+                "--backend hostlink --is_slave 必须通过 --hostlink_addr ip[:port] "
+                "或 --host_node_ip 指定 Host"
+            )
     machine_name = platform.node()
-    machine_name = "".join([c if c.isalnum() or c == "_" else "_" for c in machine_name])
+    machine_name = "".join(
+        [c if c.isalnum() or c == "_" else "_" for c in machine_name]
+    )
     BasicConfig.machine_name = machine_name
     BasicConfig.vis_2d_enable = args_dict["2d_vis"]
     BasicConfig.check_mode = check_mode
@@ -988,7 +1615,9 @@ def main():
     # Step -1: 预读取 graph 中的 community.* class，并在 build_registry 前挂载社区设备包
     if not check_mode and not workflow_upload:
         startup_json_preview = None
-        graph_file_path = _resolve_graph_file_path(args_dict.get("graph") or BasicConfig.startup_json_path)
+        graph_file_path = _resolve_graph_file_path(
+            args_dict.get("graph") or BasicConfig.startup_json_path
+        )
         args_dict["_graph_file_path"] = graph_file_path
         graph_preview = _load_graph_json_preview(graph_file_path)
 
@@ -997,7 +1626,10 @@ def main():
             from unilabos.app.web import http_client as _http_client_for_community
 
             http_client_for_community = _http_client_for_community
-            if graph_preview is None and graph_file_path is None:
+            if should_request_remote_startup(
+                startup_json=startup_json_preview,
+                graph_file_path=graph_file_path,
+            ):
                 startup_json_preview = http_client_for_community.request_startup_json()
                 args_dict["_startup_json"] = startup_json_preview
                 graph_preview = startup_json_preview
@@ -1020,7 +1652,9 @@ def main():
 
             if community_result.devices_dirs:
                 existing_devices_dirs = args_dict.get("devices") or []
-                args_dict["devices"] = existing_devices_dirs + community_result.devices_dirs
+                args_dict["devices"] = (
+                    existing_devices_dirs + community_result.devices_dirs
+                )
                 if not skip_env_check:
                     from unilabos.utils.environment_check import (
                         check_device_package_requirements,
@@ -1032,7 +1666,9 @@ def main():
                     if community_result.dependencies and not install_requirements_list(
                         community_result.dependencies, label="community"
                     ):
-                        print_status("community 设备包 pyproject 依赖安装失败，程序退出", "error")
+                        print_status(
+                            "community 设备包 pyproject 依赖安装失败，程序退出", "error"
+                        )
                         os._exit(1)
                     if not check_device_package_requirements(args_dict["devices"]):
                         print_status("community 设备包依赖检查失败，程序退出", "error")
@@ -1059,7 +1695,10 @@ def main():
     if check_mode:
         device_count = len(lab_registry.device_type_registry)
         resource_count = len(lab_registry.resource_type_registry)
-        print_status(f"Check mode: 注册表验证完成 ({device_count} 设备, {resource_count} 资源)，退出", "info")
+        print_status(
+            f"Check mode: 注册表验证完成 ({device_count} 设备, {resource_count} 资源)，退出",
+            "info",
+        )
         os._exit(0)
 
     # 以下导入依赖 ROS2 环境，check_mode 已退出不需要
@@ -1073,48 +1712,55 @@ def main():
     from unilabos.app.backend import start_backend
     from unilabos.app.web import http_client
     from unilabos.app.web import start_server
-    from unilabos.app.register import register_devices_and_resources
     from unilabos.resources.resource_tracker import ResourceTreeSet, ResourceDict
 
-    # Step 1: 上传全部注册表到服务端，同步保存到 unilabos_data
+    # 模板写入只允许独立 template-sync 初始化 Job；常驻 Edge 不持有开发者身份。
     if BasicConfig.upload_registry:
-        if BasicConfig.ak and BasicConfig.sk:
-            # print_status("开始注册设备到服务端...", "info")
-            try:
-                register_devices_and_resources(lab_registry)
-                # print_status("设备注册完成", "info")
-            except Exception as e:
-                print_status(f"设备注册失败: {e}", "error")
-        else:
-            print_status("未提供 ak 和 sk，跳过设备注册", "info")
-    else:
-        print_status("本次启动注册表不报送云端，如果您需要联网调试，请在启动命令增加--upload_registry", "warning")
+        print_status(
+            "--upload_registry 已停用；请先运行独立 template-sync 初始化 Job",
+            "warning",
+        )
 
     workflow_upload = args_dict.get("command") in ("workflow_upload", "wf")
 
     # 使用远程资源启动
     if not workflow_upload and args_dict["use_remote_resource"]:
-        print_status("后续运行必须拥有一个实验室，请前往 https://leap-lab.bohrium.com 注册实验室！", "warning")
+        print_status(
+            "后续运行必须拥有一个实验室，请前往 https://leap-lab.bohrium.com 注册实验室！",
+            "warning",
+        )
         os._exit(1)
     graph: nx.Graph
     resource_tree_set: ResourceTreeSet
     resource_links: List[Dict[str, Any]]
-    request_startup_json = args_dict.get("_startup_json")
-    if request_startup_json is None:
-        request_startup_json = http_client.request_startup_json()
-
     file_path = args_dict.get("_graph_file_path")
     if file_path is None:
-        file_path = _resolve_graph_file_path(args_dict.get("graph") or BasicConfig.startup_json_path)
+        file_path = _resolve_graph_file_path(
+            args_dict.get("graph") or BasicConfig.startup_json_path
+        )
+    request_startup_json = args_dict.get("_startup_json")
+    if should_request_remote_startup(
+        startup_json=request_startup_json,
+        graph_file_path=file_path,
+    ):
+        request_startup_json = http_client.request_startup_json()
+    elif request_startup_json is None and file_path is None:
+        # A local Host may intentionally own no devices yet.  Slave validation
+        # below still rejects this payload because a Slave identity is derived
+        # from its globally unique startup device IDs.
+        request_startup_json = {"nodes": [], "links": []}
     if file_path is None:
         if not request_startup_json:
             print_status(
-                "未指定设备加载文件路径，尝试从HTTP获取失败，请检查网络或者使用-g参数指定设备加载文件路径", "error"
+                "未指定设备加载文件路径，尝试从HTTP获取失败，请检查网络或者使用-g参数指定设备加载文件路径",
+                "error",
             )
             os._exit(1)
         else:
             print_status("联网获取设备加载文件成功", "info")
-        graph, resource_tree_set, resource_links = read_node_link_json(request_startup_json)
+        graph, resource_tree_set, resource_links = read_node_link_json(
+            request_startup_json
+        )
     else:
         if file_path.endswith(".json"):
             graph, resource_tree_set, resource_links = read_node_link_json(file_path)
@@ -1128,7 +1774,9 @@ def main():
     materials.extend(lab_registry.obtain_registry_device_info())
     materials = {k["id"]: k for k in materials}
     # 从 ResourceTreeSet 中获取节点信息
-    nodes = {node.res_content.id: node.res_content for node in resource_tree_set.all_nodes}
+    nodes = {
+        node.res_content.id: node.res_content for node in resource_tree_set.all_nodes
+    }
     edge_info = len(resource_edge_info)
     for ind, i in enumerate(resource_edge_info[::-1]):
         source_node: ResourceDict = nodes[i["source"]]
@@ -1140,10 +1788,14 @@ def main():
         source_handle = i["sourceHandle"]
         target_handle = i["targetHandle"]
         source_handler_keys = [
-            h["handler_key"] for h in materials[source_node.klass]["handles"] if h["io_type"] == "source"
+            h["handler_key"]
+            for h in materials[source_node.klass]["handles"]
+            if h["io_type"] == "source"
         ]
         target_handler_keys = [
-            h["handler_key"] for h in materials[target_node.klass]["handles"] if h["io_type"] == "target"
+            h["handler_key"]
+            for h in materials[target_node.klass]["handles"]
+            if h["io_type"] == "target"
         ]
         if source_handle not in source_handler_keys:
             print_status(
@@ -1161,9 +1813,15 @@ def main():
             continue
 
     # 如果从远端获取了物料信息，则与本地物料进行同步
-    if file_path is not None and request_startup_json and "nodes" in request_startup_json:
+    if (
+        file_path is not None
+        and request_startup_json
+        and "nodes" in request_startup_json
+    ):
         print_status("开始同步远端物料到本地...", "info")
-        remote_tree_set = ResourceTreeSet.from_raw_dict_list(request_startup_json["nodes"])
+        remote_tree_set = ResourceTreeSet.from_raw_dict_list(
+            request_startup_json["nodes"]
+        )
         resource_tree_set.merge_remote_resources(remote_tree_set)
         print_status("远端物料同步完成", "info")
 
@@ -1176,30 +1834,162 @@ def main():
     args_dict["devices_config"] = resource_tree_set
     args_dict["graph"] = graph_res.physical_setup_graph
 
+    slave_device_ids: List[str] = []
+    if not BasicConfig.is_host_mode:
+        from unilabos.app.scheduler.host_network import (
+            require_slave_startup_device_ids,
+        )
+
+        try:
+            slave_device_ids = require_slave_startup_device_ids(resource_tree_set)
+        except ValueError as exc:
+            print_status(str(exc), "error")
+            os._exit(2)
+
     if args_dict["controllers"] is not None:
-        args_dict["controllers_config"] = yaml.safe_load(open(args_dict["controllers"], encoding="utf-8"))
+        args_dict["controllers_config"] = yaml.safe_load(
+            open(args_dict["controllers"], encoding="utf-8")
+        )
     else:
         args_dict["controllers_config"] = None
 
     args_dict["bridges"] = []
 
-    if "fastapi" in args_dict["app_bridges"]:
+    if should_attach_legacy_http_bridge(args_dict):
         args_dict["bridges"].append(http_client)
-    # 获取通信客户端（仅支持WebSocket）
     if BasicConfig.is_host_mode:
-        comm_client = get_communication_client()
+        comm_client = None
+        edge_control_client = None
+        communication_clients = []
         if "websocket" in args_dict["app_bridges"]:
+            comm_client = get_communication_client()
             args_dict["bridges"].append(comm_client)
+            communication_clients.append(comm_client)
+            comm_client.start()
+        if "edge_control" in args_dict["app_bridges"]:
+            from unilabos.app.edge_control import EdgeControlClient
+
+            edge_control_client = EdgeControlClient()
+            args_dict["bridges"].append(edge_control_client)
+            communication_clients.append(edge_control_client)
+            edge_control_client.start()
+            print_status(
+                "Edge 生产控制面已启用（HTTP 事实数据 + WebSocket 短通知）",
+                "info",
+            )
+
+        if communication_clients:
 
             def _exit(signum, frame):
-                comm_client.stop()
+                for communication_client in communication_clients:
+                    communication_client.stop()
                 sys.exit(0)
 
             signal.signal(signal.SIGINT, _exit)
             signal.signal(signal.SIGTERM, _exit)
-            comm_client.start()
+
+        # Host owns the embedded material DB even when workflow scheduling is
+        # disabled.  Slaves never execute this branch and therefore never open
+        # the SQLite file; their device queries terminate at HostLink.
+        inventory_db = ""
+        material_uses_microbackend = HTTPConfig.material_source in {
+            "microbackend",
+            "auto",
+        }
+        if should_start_embedded_material_service(
+            args_dict,
+            is_host_mode=BasicConfig.is_host_mode,
+        ):
+            from unilabos.app.scheduler.integration import setup_edge_inventory
+
+            inventory_path = runtime_storage_paths.inventory_db
+            if inventory_path is None:
+                raise ValueError("embedded material service requires --material_db")
+            inventory_db = str(inventory_path)
+            setup_edge_inventory(
+                inventory_db,
+                ws_client=(
+                    comm_client
+                    if "websocket" in args_dict["app_bridges"]
+                    else None
+                ),
+            )
+            print_status(
+                f"Host Edge 物料服务已启用 (SQLite WAL: {inventory_db})",
+                "info",
+            )
+        elif material_uses_microbackend:
+            print_status(
+                f"Host 使用独立物料微后端: {HTTPConfig.material_microbackend_addr}",
+                "info",
+            )
+
+        if material_uses_microbackend:
+            # microbackend 物料权威：给 HostNode 补 resource_tree_add 本地等价
+            # 入口（恒等 UUID），否则 Slave 启动注册的资源树服务返回 "FAILED"
+            # 导致 Slave 端 JSON 解析崩溃（ros2 双进程链路无法建立）。
+            from unilabos.app.scheduler.integration import (
+                MicrobackendMaterialBridge,
+            )
+
+            args_dict["bridges"].append(MicrobackendMaterialBridge())
+
+        # Edge 工作流调度器：接收 workflow_start 整图、拆解 DAG、每个 job 完成后重排
+        if should_start_edge_scheduler(
+            args_dict,
+            is_host_mode=BasicConfig.is_host_mode,
+        ):
+            from unilabos.app.scheduler.integration import setup_edge_scheduler
+
+            _edge_sched, edge_exec_backend = setup_edge_scheduler(
+                ws_client=(
+                    comm_client
+                    if "websocket" in args_dict["app_bridges"]
+                    else None
+                ),
+                ordering_url=args_dict.get("edge_scheduler_ordering_url", ""),
+                inventory_db_path=inventory_db,
+                storage_paths=runtime_storage_paths,
+            )
+            # backend 是 bridge 形状(publish_job_status)，注册进 HostNode.bridges 收执行回报
+            args_dict["bridges"].append(edge_exec_backend)
+            print_status(
+                "Edge 调度微后端已启用 (DAG 调度 + 设备状态 + 工作流历史)",
+                "info",
+            )
+        else:
+            print_status(
+                "Edge 调度微后端已显式关闭；微前端的调度、"
+                "设备状态和工作流历史接口将不可用",
+                "warning",
+            )
+
+        # Host/Slave 连接、心跳和 ROS 组网配置由 Edge 微后端拥有。
+        # HostNode 稍后创建时只向已启动的服务挂接运行时资源树。
+        # 例外：--backend hostlink 时 HostLink TCP server 由 backend 运行时
+        # （HostLinkBackendRuntime）拥有，它自带设备 RPC/资源 handler，
+        # 这里不再启动 Edge 微后端的组网服务（否则端口冲突且 handler 不同）。
+        if args_dict["backend"] != "hostlink":
+            from unilabos.app.scheduler.host_network import (
+                setup_host_network_service,
+            )
+            from unilabos.config.config import HostLinkConfig
+
+            host_network = setup_host_network_service()
+            if host_network is not None:
+                print_status(
+                    f"Edge 微后端已监听 Slave 连接: "
+                    f"{HostLinkConfig.bind}:{host_network.server.port}",
+                    "info",
+                )
     else:
         print_status("SlaveMode跳过Websocket连接")
+        if args_dict["backend"] != "hostlink":
+            from unilabos.app.scheduler.host_network import (
+                setup_slave_network_client,
+            )
+
+            setup_slave_network_client(device_ids=slave_device_ids)
 
     args_dict["resources_mesh_config"] = {}
     args_dict["resources_edge_config"] = resource_edge_info
@@ -1219,24 +2009,28 @@ def main():
             )
             args_dict["resources_mesh_config"] = resource_visualization.resource_model
             start_backend(**args_dict)
-            server_thread = threading.Thread(
-                target=start_server,
-                kwargs=dict(
-                    open_browser=not BasicConfig.disable_browser,
-                    port=BasicConfig.port,
-                ),
-            )
-            server_thread.start()
+            if "fastapi" in args_dict["app_bridges"]:
+                server_thread = threading.Thread(
+                    target=start_server,
+                    kwargs=dict(
+                        open_browser=not BasicConfig.disable_browser,
+                        port=BasicConfig.port,
+                    ),
+                )
+                server_thread.start()
             asyncio.set_event_loop(asyncio.new_event_loop())
             try:
                 resource_visualization.start()
             except OSError as e:
                 if "AMENT_PREFIX_PATH" in str(e):
-                    print_status(f"ROS 2环境未正确设置，跳过3D可视化启动。错误详情: {e}", "warning")
+                    print_status(
+                        f"ROS 2环境未正确设置，跳过3D可视化启动。错误详情: {e}",
+                        "warning",
+                    )
                     print_status(
                         "建议解决方案：\n"
                         "1. 激活Conda环境: conda activate unilab\n"
-                        "2. 或使用 --backend simple 参数\n"
+                        "2. 或使用 --backend basic 参数\n"
                         "3. 或使用 --visual disable 参数禁用可视化",
                         "info",
                     )
@@ -1245,23 +2039,34 @@ def main():
             while True:
                 time.sleep(1)
         else:
-            start_backend(**args_dict)
-            restart_requested = start_server(
-                open_browser=not BasicConfig.disable_browser,
-                port=BasicConfig.port,
-            )
+            backend_thread = start_backend(**args_dict)
+            # 只有声明支持 FastAPI bridge 的 backend 才加载 Web 管理面；
+            # basic/hostlink/dora 直接守护 backend 线程。
+            if "fastapi" in args_dict["app_bridges"]:
+                restart_requested = start_server(
+                    open_browser=not args_dict["disable_browser"],
+                    port=BasicConfig.port,
+                )
+            else:
+                backend_thread.join()
+                restart_requested = False
             if restart_requested:
                 print_status("[Main] Restart requested, cleaning up...", "info")
                 cleanup_for_restart()
                 return
     else:
-        start_backend(**args_dict)
+        backend_thread = start_backend(**args_dict)
 
-        # 启动服务器（默认支持WebSocket触发重启）
-        restart_requested = start_server(
-            open_browser=not BasicConfig.disable_browser,
-            port=BasicConfig.port,
-        )
+        # 启动服务器（默认支持WebSocket触发重启）；无 fastapi bridge 的
+        # backend（basic/hostlink/dora）不加载 Web 管理面，守护 backend 线程。
+        if "fastapi" in args_dict["app_bridges"]:
+            restart_requested = start_server(
+                open_browser=not args_dict["disable_browser"],
+                port=BasicConfig.port,
+            )
+        else:
+            backend_thread.join()
+            restart_requested = False
         if restart_requested:
             print_status("[Main] Restart requested, cleaning up...", "info")
             cleanup_for_restart()

@@ -4,12 +4,12 @@ import time as time_module  # 重命名time模块，避免与参数冲突
 from typing import Dict, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from unilabos.ros.nodes.base_device_node import BaseROS2DeviceNode
+    from unilabos.device_runtime.node import DeviceNode
 
 class VirtualHeatChill:
     """Virtual heat chill device for HeatChillProtocol testing 🌡️"""
     
-    _ros_node: "BaseROS2DeviceNode"
+    _ros_node: "DeviceNode"
     
     def __init__(self, device_id: str = None, config: Dict[str, Any] = None, **kwargs):
         # 处理可能的不同调用方式
@@ -40,7 +40,7 @@ class VirtualHeatChill:
         print(f"🌡️ === 虚拟温控设备 {self.device_id} 已创建 === ✨")
         print(f"🔥 温度范围: {self._min_temp}°C ~ {self._max_temp}°C | 🌪️ 最大搅拌: {self._max_stir_speed} RPM")
     
-    def post_init(self, ros_node: "BaseROS2DeviceNode"):
+    def post_init(self, ros_node: "DeviceNode"):
         self._ros_node = ros_node
     
     async def initialize(self) -> bool:
@@ -75,14 +75,25 @@ class VirtualHeatChill:
         self.logger.info(f"✅ 温控设备 {self.device_id} 清理完成 💤")
         return True
     
-    async def heat_chill(self, temp: float, time, stir: bool,
-                        stir_speed: float, purpose: str, vessel: dict = {}) -> bool:
+    async def heat_chill(
+        self,
+        temp: float,
+        time,
+        stir: bool,
+        stir_speed: float,
+        purpose: str,
+        vessel: dict = {},
+        temp_spec: str = "",
+        time_spec: str = "",
+        pressure: str = "",
+        reflux_solvent: str = "",
+    ) -> bool:
         """Execute heat chill action - 🔧 修复：确保参数类型正确"""
         
         # 🔧 关键修复：确保所有参数类型正确
         try:
             temp = float(temp)
-            time_value = float(time)  # 强制转换为浮点数
+            time_value = float(time or 1.0)  # 历史 ROS 零值为空串时使用安全的 1 秒
             stir_speed = float(stir_speed)
             stir = bool(stir)
             purpose = str(purpose)

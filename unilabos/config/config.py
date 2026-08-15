@@ -2,17 +2,34 @@ import base64
 import traceback
 import os
 import importlib.util
+import re
 from typing import Optional, Literal
 from unilabos.utils import logger
 
 
+HOST_NODE_REGISTRY_NAME = "host_node"
+DEFAULT_HOST_NODE_NAME = HOST_NODE_REGISTRY_NAME
+_ROS_NODE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 class BasicConfig:
+    # 运行时 backend 名称由 unilabos.app.backend 统一规范化。
+    backend: Literal["basic", "hostlink", "ros2", "dora"] = "ros2"
+    app_bridges: tuple = ("websocket", "fastapi")
     ak = ""
     sk = ""
     working_dir = ""
+    # 由主组合根一次解析；Store 不得再从 working_dir 或环境变量推导路径。
+    runtime_storage_paths = None
+    scheduler_authority_profile = "local_scheduler"
     config_path = ""
     is_host_mode = True
-    slave_no_host = False  # 是否跳过rclient.wait_for_service()
+    # False（默认）：Slave 必须等 HostLink/Host ROS 服务就绪后才初始化 ROS。
+    # True：显式离线降级，跳过首次 Host 等待及旧 ROS 注册，HostLink 仍后台重连。
+    slave_no_host = False
+    # HostNode 的运行时实例名（资源根 id/name、ROS node/action namespace）。
+    # 设备类型/注册表键仍固定为 ``host_node``，两者不可混用。
+    host_node_name = DEFAULT_HOST_NODE_NAME
     upload_registry = False
     machine_name = "undefined"
     vis_2d_enable = False
@@ -20,13 +37,15 @@ class BasicConfig:
     enable_resource_load = True
     communication_protocol = "websocket"
     startup_json_path = None  # 填写绝对路径
-    disable_browser = False  # 只禁止浏览器自动打开，不停止管理端服务
-    port = 8002  # 管理端 HTTP/Web API 与主微前端服务
+    disable_browser = False  # 禁止浏览器自动打开
+    port = 8002  # 本地HTTP服务
     check_mode = False  # CI 检查模式，用于验证 registry 导入和文件一致性
     test_mode = False  # 测试模式，所有动作不实际执行，返回模拟结果
     extra_resource = False  # 是否加载lab_开头的额外资源
     # 'TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'
-    log_level: Literal["TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "DEBUG"
+    log_level: Literal["TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = (
+        "DEBUG"
+    )
 
     @classmethod
     def auth_secret(cls):
@@ -35,6 +54,24 @@ class BasicConfig:
         target = f"{cls.ak}:{cls.sk}"
         base64_target = base64.b64encode(target.encode("utf-8")).decode("utf-8")
         return base64_target
+
+
+def resolve_host_node_name(value: Optional[str] = None) -> str:
+    """Return a ROS-safe HostNode runtime name.
+
+    ``host_node`` remains the stable registry/type name.  This value is only
+    the renameable instance identity used by resources and ROS endpoints.
+    """
+
+    name = str(BasicConfig.host_node_name if value is None else value).strip()
+    if not name:
+        name = DEFAULT_HOST_NODE_NAME
+    if not _ROS_NODE_NAME_PATTERN.fullmatch(name):
+        raise ValueError(
+            "HostNode name must start with a letter or underscore and contain "
+            "only ASCII letters, digits, and underscores"
+        )
+    return name
 
 
 # WebSocket配置
@@ -47,31 +84,82 @@ class WSConfig:
     ws_ping_timeout = 8  # pong等待超时（秒），对齐服务端 PongWait
 
 
+# Uni-Lab 后端生产控制面配置。该客户端与旧 schedule WebSocket 分离，
+# 只传短通知；Job 参数、反馈和结果统一经 HTTPConfig 对应的数据面传输。
+class EdgeControlConfig:
+    api_key = ""
+    edge_key = ""
+    instance_uuid = ""
+    capability_revision = "unilabos-edge-v1"
+    scheduler_addr = ""
+    backend_addr = ""
+    state_db = ""
+    reconnect_interval = 5.0
+    request_timeout = 10.0
+    event_retry_interval = 5.0
+
+
 # HTTP配置
 class HTTPConfig:
     remote_addr = "https://leap-lab.bohrium.com/api/v1"
     # schedule 通道（WebSocket）地址；为空时从 remote_addr 派生：带端口则 +1，否则沿用原 netloc
     schedule_addr = ""
+    # Edge 微后端的物料查询来源：microbackend（默认）/ backend / auto（本地未命中再查正式后端）
+    material_source = "microbackend"
+    # 空时使用主进程 http://127.0.0.1:{BasicConfig.port}/api/v1；独立 scheduler 可填 :8092/api/v1
+    material_microbackend_addr = ""
+    material_query_timeout = 10
 
 
-# Host/Slave ROS2 组网控制通道。Host 在 ROS backend 启动时监听；Slave 只有在
-# ``host`` 非空（--host_node_ip）时连接，不接管物料、动作或微后端职责。
+# Host-Slave TCP 请求通路（HostLink）由 Edge 微后端拥有：负责连接生命周期、
+# 在线监控、物料转发与 ROS 配置下发；HostNode 只提供运行时资源树兜底。
 class HostLinkConfig:
     enable = True
-    host = ""  # Slave 侧指定的 HostNode IP/主机名
-    port = 7302
-    bind = "0.0.0.0"
-    advertise_ip = ""  # Host 下发给 Slave 的可达地址；空时自动探测
-    heartbeat_interval = 5.0
-    heartbeat_timeout = 15.0
-    connect_timeout = 5.0
-    request_timeout = 10.0
-    ros_assist_apply = True
-    ros_domain_id = ""  # 空时沿用 ROS_DOMAIN_ID
-    ros_discovery_range = ""  # SYSTEM_DEFAULT / SUBNET / LOCALHOST / OFF
-    ros_static_peers = ""  # 分号分隔
-    # 外部 Fast DDS Discovery Server 的 host:port；off 表示明确清除继承值。
+    host = ""  # Slave 侧：Host 微后端 IP；空 = 不启用 TCP 通路，走旧 ROS 链路
+    port = 7302  # 通路端口（host 监听 / slave 连接）
+    bind = "0.0.0.0"  # host 侧监听地址
+    advertise_ip = ""  # host 对外 IP（下发 slave 作 ROS 静态对端）；空 = 自动探测
+    heartbeat_interval = 5  # slave ping 周期（秒）
+    heartbeat_timeout = 15  # host 判离线阈值（秒）
+    connect_timeout = 5  # 连接/握手超时（秒）
+    request_timeout = 10  # 单请求超时（秒）
+    # ROS 组网协助（host 经握手下发，slave 在 rclpy.init 前套用；空 = 沿用 host 环境变量）
+    ros_assist_apply = (
+        True  # slave 是否套用 host 下发的组网信息；False = 完全用本地环境
+    )
+    # （隔离场景/联网测试/手动管理组网时关闭：HostLink 照常连接，仅不动 ROS 环境）
+    ros_domain_id = ""  # ROS_DOMAIN_ID
+    ros_discovery_range = (
+        ""  # SUBNET / LOCALHOST / OFF；OFF = 关闭组播自动发现（纯单播降级）
+    )
+    ros_static_peers = ""  # 分号分隔 ip 列表；空 = 自动用 advertise_ip
+    # 空 = Host 微后端自动启动 Fast DDS Discovery Server；off = 禁用；
+    # ip:port = 使用外部 Server，不由本进程管理。
     ros_discovery_server = ""
+    # 0 = 复用 HostLink 的数字端口（HostLink/TCP + Fast DDS/UDP）；非零可分开指定。
+    ros_discovery_port = 0
+
+
+# OpenTelemetry/SigNoz（默认关闭；仅显式开启时加载可选 SDK）。
+# 环境变量既可走配置映射（UNILABOS_OTELCONFIG_*），也支持标准 OTEL_*；
+# 标准变量优先级更高，见 unilabos.utils.tracing.TracingSettings。
+class OTelConfig:
+    enabled = False
+    endpoint = ""  # OTLP/gRPC，例如 http://127.0.0.1:4317
+    insecure = True
+    service_name = "uni-lab-edge"  # 对齐云端 uni-lab-http / uni-lab-scheduler
+    service_namespace = "unilab"
+    service_version = "0.11.3"
+    deployment_environment = ""
+    headers = ""  # 逗号分隔 key=value；不得写入日志
+    resource_attributes = ""  # 逗号分隔 key=value；敏感键会被过滤
+    trace_sampler = "parentbased_always_on"
+    sample_ratio = 1.0
+    max_queue_size = 2048
+    max_export_batch_size = 512
+    schedule_delay_ms = 5000
+    export_timeout_ms = 5000
+    shutdown_timeout_ms = 5000
 
 
 # ROS配置
@@ -102,7 +190,7 @@ def _update_config_from_env():
         if not env_key.startswith(prefix):
             continue
         try:
-            key_path = env_key[len(prefix):]  # Remove UNILAB_ prefix
+            key_path = env_key[len(prefix) :]  # Remove UNILAB_ prefix
             class_field = key_path.upper().split("_", 1)
             if len(class_field) != 2:
                 logger.warning(f"[ENV] 环境变量格式不正确：{env_key}")
@@ -128,7 +216,9 @@ def _update_config_from_env():
                     break
 
             if matched_field is None:
-                logger.warning(f"[ENV] 类 {matched_cls.__name__} 中未找到字段：{field_key}")
+                logger.warning(
+                    f"[ENV] 类 {matched_cls.__name__} 中未找到字段：{field_key}"
+                )
                 continue
 
             current_value = getattr(matched_cls, matched_field)
@@ -142,7 +232,15 @@ def _update_config_from_env():
             else:
                 value = env_value
             setattr(matched_cls, matched_field, value)
-            logger.info(f"[ENV] 设置 {matched_cls.__name__}.{matched_field} = {value}")
+            field_name = matched_field.lower()
+            sensitive = any(
+                marker in field_name
+                for marker in ("secret", "token", "password", "api_key", "headers")
+            ) or field_name in {"ak", "sk"}
+            display_value = "***" if sensitive and str(value) else value
+            logger.info(
+                f"[ENV] 设置 {matched_cls.__name__}.{matched_field} = {display_value}"
+            )
         except Exception as e:
             logger.warning(f"[ENV] 解析环境变量 {env_key} 失败: {e}")
 

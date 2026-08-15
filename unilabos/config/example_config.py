@@ -1,8 +1,12 @@
 # unilabos的配置文件
 
+
 class BasicConfig:
     ak = ""  # 实验室网页给您提供的ak代码，您可以在配置文件中指定，也可以通过运行unilabos时以 --ak 传入，优先按照传入参数解析
     sk = ""  # 实验室网页给您提供的sk代码，您可以在配置文件中指定，也可以通过运行unilabos时以 --sk 传入，优先按照传入参数解析
+    # HostNode 运行时实例名；同时作为资源根 id/name 与 /devices/<name>/... ROS 路径。
+    # 仅支持字母、数字、下划线，且不能以数字开头。注册表设备类型仍固定为 host_node。
+    host_node_name = "host_node"
     port = 8002  # 管理端 HTTP/Web API 与主微前端端口
     disable_browser = False  # 只禁止自动打开浏览器，不停止管理端服务
 
@@ -15,18 +19,46 @@ class WSConfig:
     ws_ping_timeout = 7  # pong等待超时（秒），对齐服务端 PongWait
 
 
-# Host/Slave ROS2 组网；Slave 推荐通过 --host-node-ip 指定 Host，不必写死在文件中。
+# 生产环境使用 --app_bridges edge_control 时启用；api_key 建议通过
+# UNILABOS_EDGECONTROLCONFIG_API_KEY 环境变量注入。
+class EdgeControlConfig:
+    api_key = ""
+    edge_key = ""
+    instance_uuid = ""
+    capability_revision = "unilabos-edge-v1"
+    scheduler_addr = ""  # 例如 http://scheduler:8081
+    backend_addr = ""  # 例如 http://backend:8080/api/v1
+    state_db = ""  # 空 = <working_dir>/edge_control.db
+
+
+# Edge 微后端物料查询。默认查集成在主进程中的服务；若仓储随
+# scheduler 独立运行，可把地址改成 http://127.0.0.1:8092/api/v1。
+class HTTPConfig:
+    material_source = "microbackend"  # microbackend / backend / auto
+    material_microbackend_addr = ""
+    material_query_timeout = 10
+
+
+# HostLink 由 Edge 微后端拥有：Host 监听所有 Slave、下发 ROS 网络策略并代理物料查询。
 class HostLinkConfig:
     enable = True
+    host = ""  # Slave 填 Host 微后端 IP；Host 留空
     port = 7302
     bind = "0.0.0.0"
-    advertise_ip = ""  # Host 多网卡时填写 Slave 可达 IP
-    heartbeat_interval = 5.0
-    heartbeat_timeout = 15.0
-    connect_timeout = 5.0
-    request_timeout = 10.0
+    advertise_ip = ""  # 空 = 自动探测 Host 对外 IP
     ros_assist_apply = True
-    ros_domain_id = ""  # Host 可在此统一配置，也可用 --ros-domain-id
+    ros_domain_id = ""
     ros_discovery_range = ""
     ros_static_peers = ""
-    ros_discovery_server = ""  # 外部 Fast DDS host:port；off 表示禁用
+    ros_discovery_server = ""  # 空=Host 自动启动；off=禁用；ip:port=外部服务
+    ros_discovery_port = 0  # 0=复用 HostLink 数字端口（TCP/UDP 各自监听）
+
+
+# OpenTelemetry/SigNoz 默认关闭。生产环境建议用环境变量注入 endpoint/headers，
+# 不要把 token 或认证 header 写进配置文件。
+class OTelConfig:
+    enabled = False
+    endpoint = ""  # OTLP/gRPC，例如 http://signoz-otel-collector:4317
+    insecure = True
+    service_name = "uni-lab-edge"
+    deployment_environment = ""

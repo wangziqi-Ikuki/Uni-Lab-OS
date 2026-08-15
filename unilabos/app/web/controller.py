@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Tuple
 
 from unilabos.app.model import JobAddReq, JobData
+from unilabos.registry.action_policy import ERROR_DECISION_TARGET_MICRO_BACKEND
 from unilabos.ros.nodes.presets.host_node import HostNode
 from unilabos.utils import logger
 
@@ -138,6 +139,19 @@ def devices() -> Tuple[bool, Any]:
         return False, "Host node not initialized"
 
     return True, host_node.devices_config
+
+
+def resources() -> Tuple[bool, Any]:
+    """获取资源配置（含 host 树在内的完整 ResourceTreeSet）
+
+    Returns:
+        Tuple[bool, Any]: (是否成功, 资源配置或错误信息)
+    """
+    host_node = HostNode.get_instance(0)
+    if host_node is None:
+        return False, "Host node not initialized"
+
+    return True, host_node.resources_config
 
 
 def job_info(job_id: str, remove_after_read: bool = True) -> JobData:
@@ -322,6 +336,7 @@ def job_add(req: JobAddReq) -> JobData:
             job_id=job_id,
             notebook_id=req.notebook_id,
             device_action_key=device_action_key,
+            error_decision_target=ERROR_DECISION_TARGET_MICRO_BACKEND,
         )
 
         host_node.send_goal(
@@ -369,7 +384,8 @@ def get_online_devices() -> Tuple[bool, Dict[str, Any]]:
             else:
                 device_id = device_key
 
-            # 获取设备详细信息
+            # Online means the HostNode ROS graph has registered this device;
+            # a HostLink TCP heartbeat alone is intentionally insufficient.
             device_info = registered_devices.get(device_id, {})
             machine_name = host_node.device_machine_names.get(device_id, "未知")
 
@@ -379,6 +395,7 @@ def get_online_devices() -> Tuple[bool, Dict[str, Any]]:
                 "machine_name": machine_name,
                 "uuid": device_info.get("uuid", "") if device_info else "",
                 "node_name": device_info.get("node_name", "") if device_info else "",
+                "transport": "ros",
             }
 
         return True, {
@@ -493,6 +510,11 @@ def get_action_schema(device_id: str, action_name: str) -> Tuple[bool, Dict[str,
                     result["schema"] = mapping.get("schema")
                     result["goal_default"] = mapping.get("goal_default")
                     result["action_type"] = str(mapping.get("type", ""))
+                    # 与注册表路径（方法2）保持同一响应契约：运行时映射本就来自
+                    # 注册表 action_value_mappings，缺这两个键会让前端专用控件
+                    # （物料/设备/模板下拉等）在真机模式下降级为普通输入框。
+                    result["handles"] = mapping.get("handles", {})
+                    result["placeholder_keys"] = mapping.get("placeholder_keys", {})
 
         # 方法2: 从 lab_registry 获取注册表信息（如果运行时没有）
         if result["schema"] is None and lab_registry:

@@ -4,6 +4,7 @@ import json
 import threading
 import time
 import traceback
+import uuid
 
 from unilabos.utils.tools import fast_dumps_str as _fast_dumps_str, fast_loads as _fast_loads
 from typing import (
@@ -35,8 +36,12 @@ from rclpy.service import Service
 from unilabos_msgs.action import SendCmd, StrSingleInput
 from unilabos_msgs.srv._serial_command import SerialCommand_Request, SerialCommand_Response
 
-from unilabos.config.config import BasicConfig
+from unilabos.config.config import BasicConfig, HOST_NODE_REGISTRY_NAME
+from unilabos.device_runtime.node import DeviceNode
 from unilabos.registry.decorators import get_topic_config
+from unilabos.registry.action_policy import (
+    SUCCESS_TYPE_NORMAL,
+)
 from unilabos.registry.placeholder_type import ResourceSlotRawInput
 from unilabos.utils.decorator import get_all_subscriptions
 
@@ -45,7 +50,12 @@ from unilabos.resources.liquids import apply_substances, resolve_site_spot
 from unilabos.resources.graphio import (
     initialize_resources,
 )
+from unilabos.resources.extra_keys import EXTRA_SAMPLE_UUID, EXTRA_UPDATE_RESOURCE_SITE
 from unilabos.resources.plr_additional_res_reg import register
+from unilabos.resources.resource_state import (
+    load_all_state_with_unilabos,
+    serialize_all_state_with_unilabos,
+)
 from unilabos.ros.msgs.message_converter import (
     String,
     convert_to_ros_msg,
@@ -69,7 +79,6 @@ from unilabos.resources.resource_tracker import (
     ResourceTreeSet,
     ResourceTreeInstance,
     ResourceDictInstance,
-    EXTRA_SAMPLE_UUID,
     PARAM_SAMPLE_UUIDS,
     JSON_UNILABOS_PARAM,
 )
@@ -77,6 +86,18 @@ from unilabos.ros.utils.driver_creator import WorkstationNodeCreator, PyLabRobot
 from rclpy.task import Task, Future
 from unilabos.utils.import_manager import default_manager
 from unilabos.utils.log import info, debug, warning, error, critical, logger, trace
+from unilabos.utils.tracing import (
+    add_event,
+    await_with_context,
+    capture_context,
+    extract_trace_context,
+    inject_trace_context,
+    record_exception,
+    set_error,
+    span,
+    start_detached_span,
+    submit_with_context,
+)
 from unilabos.utils.type_check import get_type_class, TypeEncoder, get_result_info_str
 from unilabos.utils.exception import DeviceActionError
 
@@ -84,6 +105,96 @@ if TYPE_CHECKING:
     from pylabrobot.resources import Resource as ResourcePLR
 
 T = TypeVar("T")
+
+
+def _resource_lookup_identity(
+    resource_data: Dict[str, Any],
+) -> Optional[Tuple[str, str]]:
+    """Return a backend lookup identity, or None for an empty ROS placeholder."""
+
+    nested_data = resource_data.get("data")
+    unilabos_uuid = (
+        str(nested_data.get("unilabos_uuid") or "").strip()
+        if isinstance(nested_data, dict)
+        else ""
+    )
+    if unilabos_uuid:
+        return "uuid", unilabos_uuid
+    resource_id = str(resource_data.get("id") or "").strip()
+    if resource_id:
+        return "id", resource_id
+    return None
+
+
+def _is_blank_resource_placeholder(value: Any) -> bool:
+    return isinstance(value, dict) and _resource_lookup_identity(value) is None
+
+
+def _native_driver_result_failed(
+    action_name: str, action_type: Any, value: Any
+) -> bool:
+    """原生 ROS Action 的 bool/dict success 是业务成功位；JSON Command 可返回 bool 数据。"""
+
+    type_name = str(getattr(action_type, "__name__", ""))
+    if action_name.startswith("_execute_driver_command") or type_name.startswith(
+        "UniLabJsonCommand"
+    ):
+        return False
+    if value is False:
+        return True
+    return isinstance(value, dict) and value.get("success") is False
+
+
+def _coerce_device_error_info(
+    action_name: str, raw_result: Any, error_text: Any
+) -> Dict[str, Any]:
+    """suc:false（非 Python 异常）失败路径的 ``error_info`` 归一化（P0-2）。
+
+    - 设备返回了结构化 ``error_info``（dict 且含 exception_type）→ 透传，
+      并补齐缺失的 mro/message，保证 Host 策略匹配可用；
+    - 未返回 → 合成 ``ActionResultError``，让 suc:false 与 Python 异常
+      走同一套 error_policy 解析。
+    """
+
+    error_text = str(error_text or "")
+    provided: Optional[Dict[str, Any]] = None
+    if isinstance(raw_result, dict):
+        candidate = raw_result.get("error_info")
+        if isinstance(candidate, dict) and candidate.get("exception_type"):
+            provided = dict(candidate)
+    if provided is not None:
+        exception_type = str(provided["exception_type"])
+        provided.setdefault("action_name", action_name)
+        mro = provided.get("exception_mro")
+        if not isinstance(mro, list) or not mro:
+            # 设备自定义异常名挂到 ActionResultError 谱系下，
+            # 既能按具体名匹配，也能被 ActionResultError/Exception 通配
+            provided["exception_mro"] = [
+                exception_type,
+                "ActionResultError",
+                "Exception",
+                "BaseException",
+            ]
+        else:
+            provided["exception_mro"] = [str(name) for name in mro]
+        provided.setdefault("error_message", error_text)
+        provided.setdefault("traceback", error_text)
+        return provided
+
+    message = error_text
+    if isinstance(raw_result, dict):
+        for key in ("error", "message", "reason"):
+            candidate_message = raw_result.get(key)
+            if isinstance(candidate_message, str) and candidate_message:
+                message = candidate_message
+                break
+    return {
+        "action_name": action_name,
+        "exception_type": "ActionResultError",
+        "exception_mro": ["ActionResultError", "Exception", "BaseException"],
+        "error_message": message,
+        "traceback": error_text,
+    }
 
 
 class RclpyAsyncMutex:
@@ -344,6 +455,8 @@ class PropertyPublisher:
                 value = self._normalize_value(value)
                 msg = convert_to_ros_msg(self.msg_type, value)
                 self.publisher_.publish(msg)
+                # backend 中立状态监听（hostlink/basic 状态同步复用同一挂钩）
+                self.node.emit_status(self.name, value)
                 # self.node.lab_logger().trace(f"【.publish_property】属性 {self.name} 发布成功")
         except Exception as e:
             topic = getattr(self.publisher_, "topic", self.name)
@@ -361,17 +474,35 @@ class PropertyPublisher:
         self.timer = self.node.create_timer(self.timer_period, self.publish_property)
 
 
-class BaseROS2DeviceNode(Node, Generic[T]):
+class BaseROS2DeviceNode(Node, DeviceNode, Generic[T]):
     """
     ROS2设备节点基类
 
     这个类提供了ROS2设备节点的基本功能，包括属性发布、动作服务等。
     通过泛型参数T来指定具体的设备类型。
+
+    同时混入 backend 中立的 :class:`DeviceNode` 接口：驱动只依赖通用 Node
+    方法（create_task / publish_topic / call_device_action / emit_status 等）
+    时可以在 ros2 / hostlink / basic backend 间迁移；rclpy.Node 的同名原生
+    实现（create_publisher / create_timer / declare_parameter …）在 MRO 中
+    优先，ROS2 路径行为不变。
     """
+
+    backend_name = "ros2"
 
     @property
     def identifier(self):
         return f"{self.namespace}/{self.device_id}"
+
+    @property
+    def is_host_node(self) -> bool:
+        """Whether this node has the stable HostNode device type.
+
+        Role checks must use the registry name, never the renameable runtime
+        ``device_id`` / ROS node name.
+        """
+
+        return self.registry_name == HOST_NODE_REGISTRY_NAME
 
     node_name: str
     namespace: str
@@ -460,6 +591,10 @@ class BaseROS2DeviceNode(Node, Generic[T]):
         self._cross_device_action_clients: Dict[str, ActionClient] = {}
         # 跨设备动作类型探测缓存（key: "<clean_device_id>/<function_name>"，value: 原生 Action 类型或 None）
         self._remote_action_type_cache: Dict[str, Any] = {}
+        # HostNode 在发送 goal 前按 job UUID 注入上下文；action server 消费后立即删除。
+        self._job_contexts: Dict[str, Dict[str, Any]] = {}
+        self._job_contexts_lock = threading.Lock()
+        # decision_id -> {event, decision, job_id}。服务端审批结果按 decision_id 精确唤醒。
 
         # 创建线程池执行器
         self._executor = ThreadPoolExecutor(
@@ -602,7 +737,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             for plr_instance in plr_instances:
                 self.resource_tracker.loop_update_uuid(plr_instance, uuid_maps)
             # driver 自带 create_resource 时由 driver 负责增加液体；否则走通用 apply_substances
-            _delegates_to_driver = hasattr(self.driver_instance, "create_resource") and self.node_name != "host_node"
+            _delegates_to_driver = hasattr(self.driver_instance, "create_resource") and not self.is_host_node
             # 容器自身液体 (LIQUID_INPUT_SLOT == [-1])：在快照前写入，使其归属 created_resource_tree
             if (
                 not _delegates_to_driver
@@ -761,16 +896,26 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             callback_group = self.callback_group
         await ROS2DeviceNode.async_wait_for(self, rel_time, callback_group)
 
-    @classmethod
-    async def create_task(cls, func, trace_error=True, **kwargs) -> Task:
-        return ROS2DeviceNode.run_async_func(func, trace_error, **kwargs)
+    def create_task(self, coroutine, trace_error=True, **kwargs) -> Task:
+        """Schedule a coroutine while accepting the legacy async-function form."""
+
+        if callable(coroutine):
+            return self.run_async_func(
+                coroutine,
+                trace_error,
+                **kwargs,
+            )
+        if kwargs:
+            raise TypeError("协程对象不能再接收额外关键字参数")
+
+        return rclpy.get_global_executor().create_task(coroutine)
 
     async def update_resource(self, resources: List["ResourcePLR"]):
         r = SerialCommand.Request()
         tree_set = ResourceTreeSet.from_plr_resources(resources)
         # host_node 的根物料无父 uuid 是预期状态（归属 host_node 自身、不物理挂载），不告警/不回填；
         # 其它设备的无父根物料才自动以当前设备为根。
-        is_host = self.device_id == "host_node"
+        is_host = self.is_host_node
         for tree in tree_set.trees:
             root_node = tree.root_node
             if not root_node.res_content.uuid_parent and not is_host:
@@ -786,6 +931,25 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             self.lab_logger().error(traceback.format_exc())
         self.lab_logger().trace(f"资源更新结果: {response}")
 
+    def _hostlink_get_nodes(
+        self, uuid: Optional[str] = None, res_id: Optional[str] = None, with_children: bool = True
+    ) -> Optional[List[Dict[str, Any]]]:
+        """HostLink TCP 通路查询 Host 持有的物料数据库服务。
+
+        通路不可用/查询失败返回 None，由调用方回退旧 ROS service 链路——
+        host-slave 去 ROS 化过渡期的双通道策略：TCP 优先、ROS 兜底。
+        """
+        from unilabos.hostlink import get_hostlink_client
+
+        link = get_hostlink_client()
+        if link is None or not link.online:
+            return None
+        try:
+            return link.get_resource(uuid=uuid, res_id=res_id, with_children=with_children)
+        except Exception as e:  # noqa: BLE001 - 通路异常回退 ROS，不影响业务
+            self.lab_logger().warning(f"[HostLink] 物料查询失败，回退 ROS service: {e}")
+            return None
+
     async def get_resource(self, resources_uuid: List[str], with_children: bool = True) -> ResourceTreeSet:
         """
         根据资源UUID列表获取资源树
@@ -797,6 +961,22 @@ class BaseROS2DeviceNode(Node, Generic[T]):
         Returns:
             ResourceTreeSet: 资源树集合
         """
+        # TCP 优先：HostLink 在线时逐 uuid 向 host 的物料服务查询
+        link_nodes: Optional[List[Dict[str, Any]]] = None
+        if resources_uuid:
+            collected: List[Dict[str, Any]] = []
+            for res_uuid in resources_uuid:
+                nodes = self._hostlink_get_nodes(uuid=res_uuid, with_children=with_children)
+                if nodes is None:
+                    collected = []
+                    break  # 任一失败整体回退 ROS，保持结果集一致性
+                collected.extend(nodes)
+            link_nodes = collected or None
+        if link_nodes is not None:
+            tree_set = ResourceTreeSet.from_raw_dict_list(link_nodes)
+            self.lab_logger().trace(f"[HostLink] 获取资源结果: {len(tree_set.trees)} 个资源树")
+            return tree_set
+
         response: SerialCommand.Response = await self._resource_clients["c2s_update_resource_tree"].call_async(
             SerialCommand.Request(
                 command=json.dumps(
@@ -823,19 +1003,22 @@ class BaseROS2DeviceNode(Node, Generic[T]):
         Returns:
             ResourcePLR: PLR资源实例
         """
-        r = SerialCommand.Request()
-        r.command = json.dumps(
-            {
-                "id": resource_id,
-                "uuid": None,
-                "with_children": with_children,
-            }
-        )
-        # 发送请求并等待响应
-        response: SerialCommand_Response = await self._resource_clients["resource_get"].call_async(r)
-        if not response.response:
-            raise ValueError(f"查询资源 {resource_id} 失败：服务端返回空响应")
-        raw_data = json.loads(response.response)
+        # TCP 优先：HostLink 在线时直接查 host 的物料服务
+        raw_data = self._hostlink_get_nodes(res_id=resource_id, with_children=with_children)
+        if raw_data is None:
+            r = SerialCommand.Request()
+            r.command = json.dumps(
+                {
+                    "id": resource_id,
+                    "uuid": None,
+                    "with_children": with_children,
+                }
+            )
+            # 发送请求并等待响应
+            response: SerialCommand_Response = await self._resource_clients["resource_get"].call_async(r)
+            if not response.response:
+                raise ValueError(f"查询资源 {resource_id} 失败：服务端返回空响应")
+            raw_data = json.loads(response.response)
         if not raw_data:
             raise ValueError(f"查询资源 {resource_id} 失败：返回数据为空")
 
@@ -871,8 +1054,8 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                 extra = getattr(plr_resource, "unilabos_extra", {})
                 if len(extra):
                     self.lab_logger().info(f"发现物料{plr_resource}额外参数: " + str(extra))
-                if "update_resource_site" in extra:
-                    additional_add_params["site"] = extra["update_resource_site"]
+                if EXTRA_UPDATE_RESOURCE_SITE in extra:
+                    additional_add_params["site"] = extra[EXTRA_UPDATE_RESOURCE_SITE]
                 site = additional_add_params.get("site", None)
                 spec = inspect.signature(parent_resource.assign_child_resource)
                 if "spot" in spec.parameters:
@@ -1043,7 +1226,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                 if isinstance(plr_resource, ResourceDictInstance):
                     self._lab_logger.info(f"跳过 非资源{plr_resource.res_content.name} 的更新")
                     continue
-                states = plr_resource.serialize_all_state()
+                states = serialize_all_state_with_unilabos(plr_resource)
                 original_instance: ResourcePLR = self.resource_tracker.figure_resource(
                     {"uuid": tree.root_node.res_content.uuid}, try_mode=False
                 )
@@ -1093,7 +1276,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     parent_appended = True
                 else:
                     # 判断是否变更了resource_site，重新登记
-                    target_site = original_instance.unilabos_extra.get("update_resource_site")
+                    target_site = original_instance.unilabos_extra.get(EXTRA_UPDATE_RESOURCE_SITE)
                     sites = (
                         original_parent_resource.sites
                         if original_parent_resource is not None and hasattr(original_parent_resource, "sites")
@@ -1111,12 +1294,17 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                             # 只有itemized_carrier在使用，准备弃用
                             site_index = sites.index(original_instance)
                         except ValueError:
-                            # dict 类型的 sites: 通过name匹配
+                            # dict 类型的 Sites：规范协议按占用物料 UUID 匹配，旧数据回退 name。
                             for idx, site in enumerate(sites):
-                                if original_instance.name == site["occupied_by"]:
+                                occupied_uuid = site.get("occupied_material_uuid")
+                                occupied_name = site.get("occupied_by")
+                                if (
+                                    occupied_uuid
+                                    and occupied_uuid == getattr(original_instance, "unilabos_uuid", None)
+                                ) or (occupied_name and original_instance.name == occupied_name):
                                     site_index = idx
                                     break
-                                # 默认资源会放到000，导致匹配site，后面严格按照occupied_by来匹配
+                                # 默认资源会放到000，后续必须按 occupied_material_uuid 精确匹配。
                                 # elif (original_instance.location.x == site["position"]["x"] and original_instance.location.y == site["position"]["y"] and original_instance.location.z == site["position"]["z"]):
                                 #     site_index = idx
                                 #     break
@@ -1142,7 +1330,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                 original_instance.location = plr_resource.location
                 original_instance.rotation = plr_resource.rotation
                 original_instance.barcode = plr_resource.barcode
-                original_instance.load_all_state(states)
+                load_all_state_with_unilabos(original_instance, states)
                 child_count = len(original_instance.get_all_children())
                 self.lab_logger().info(
                     f"更新了资源属性 {plr_resource}[{tree.root_node.res_content.uuid}] " f"及其子节点 {child_count} 个"
@@ -1196,7 +1384,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                                     de_dupe_parents.append(p)
                             new_tree_set = ResourceTreeSet.from_plr_resources(de_dupe_parents)  # 去重
                             for tree in new_tree_set.trees:
-                                if tree.root_node.res_content.uuid_parent is None and self.node_name != "host_node":
+                                if tree.root_node.res_content.uuid_parent is None and not self.is_host_node:
                                     tree.root_node.res_content.parent_uuid = self.uuid
                             r = SerialCommand.Request()
                             r.command = json.dumps(
@@ -1222,7 +1410,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                             if not BasicConfig.no_update_feedback:
                                 new_tree_set = ResourceTreeSet.from_plr_resources(original_instances)  # 去重
                                 for tree in new_tree_set.trees:
-                                    if tree.root_node.res_content.uuid_parent is None and self.node_name != "host_node":
+                                    if tree.root_node.res_content.uuid_parent is None and not self.is_host_node:
                                         tree.root_node.res_content.parent_uuid = self.uuid
                                 r = SerialCommand.Request()
                                 r.command = json.dumps(
@@ -1733,28 +1921,53 @@ class BaseROS2DeviceNode(Node, Generic[T]):
         """创建ROS发布者。已在 status_types 中声明的属性直接创建；@topic_config 用于覆盖默认参数。"""
         topic_cfg = {}
         driver_class = type(self.driver_instance)
+        source_name = attr_name
 
-        # 区分 @property 和普通方法两种情况
-        is_prop = hasattr(driver_class, attr_name) and isinstance(
-            getattr(driver_class, attr_name), property
-        )
+        def _source_config(name):
+            class_attr = getattr(driver_class, name, None)
+            if isinstance(class_attr, property):
+                return True, get_topic_config(class_attr.fget) if class_attr.fget is not None else {}
+            if callable(class_attr):
+                return False, get_topic_config(class_attr)
+            instance_attr = getattr(self.driver_instance, name, None)
+            if callable(instance_attr):
+                return False, get_topic_config(instance_attr)
+            return False, {}
 
-        if is_prop:
-            class_attr = getattr(driver_class, attr_name)
-            if class_attr.fget is not None:
-                topic_cfg = get_topic_config(class_attr.fget)
-        else:
-            if hasattr(self.driver_instance, attr_name):
-                method = getattr(self.driver_instance, attr_name)
-                if callable(method):
-                    topic_cfg = get_topic_config(method)
+        # status_types 使用对外状态名；这里反查实际 property/getter。
+        is_prop, topic_cfg = _source_config(source_name)
+        instance_attrs = getattr(self.driver_instance, "__dict__", {})
+        source_exists = hasattr(driver_class, source_name) or source_name in instance_attrs
+        if topic_cfg.get("name") != attr_name:
+            for base in driver_class.__mro__:
+                for candidate_name, candidate in vars(base).items():
+                    if isinstance(candidate, property):
+                        candidate_cfg = get_topic_config(candidate.fget) if candidate.fget is not None else {}
+                        candidate_is_prop = True
+                    elif callable(candidate):
+                        candidate_cfg = get_topic_config(candidate)
+                        candidate_is_prop = False
+                    else:
+                        continue
+                    if candidate_cfg.get("name") == attr_name:
+                        source_name = candidate_name
+                        is_prop = candidate_is_prop
+                        topic_cfg = candidate_cfg
+                        break
+                if topic_cfg.get("name") == attr_name:
+                    break
+        if source_name == attr_name and not source_exists:
+            getter_name = f"get_{attr_name}"
+            if hasattr(driver_class, getter_name) or getter_name in instance_attrs:
+                source_name = getter_name
+                is_prop, topic_cfg = _source_config(source_name)
 
         # 发布名称优先级: @topic_config(name=...) > get_ 前缀去除 > attr_name
         cfg_name = topic_cfg.get("name")
         if cfg_name:
             publish_name = cfg_name
-        elif attr_name.startswith("get_"):
-            publish_name = attr_name[4:]
+        elif source_name.startswith("get_"):
+            publish_name = source_name[4:]
         else:
             publish_name = attr_name
 
@@ -1770,17 +1983,17 @@ class BaseROS2DeviceNode(Node, Generic[T]):
         def get_device_attr():
             try:
                 if is_prop:
-                    return getattr(self.driver_instance, attr_name)
+                    return getattr(self.driver_instance, source_name)
                 else:
-                    return getattr(self.driver_instance, attr_name)()
+                    return getattr(self.driver_instance, source_name)()
             except AttributeError as ex:
                 if ex.args[0].startswith(f"AttributeError: '{self.driver_instance.__class__.__name__}' object"):
                     self.lab_logger().error(
-                        f"publish error, {str(type(self.driver_instance))[8:-2]} has no attribute '{attr_name}'"
+                        f"publish error, {str(type(self.driver_instance))[8:-2]} has no attribute '{source_name}'"
                     )
                 else:
                     self.lab_logger().error(
-                        f"publish error, when {str(type(self.driver_instance))[8:-2]} getting attribute '{attr_name}'"
+                        f"publish error, when {str(type(self.driver_instance))[8:-2]} getting attribute '{source_name}'"
                     )
                     self.lab_logger().error(traceback.format_exc())
 
@@ -1992,6 +2205,19 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             self.lab_logger().error(f"创建订阅者 {topic} 失败，类型: {msg_type}，错误: {ex}\n{traceback.format_exc()}")
             return None
 
+    def _resolve_driver_method_name(self, action_name: str) -> str:
+        """把注册表中的对外动作名解析为 driver 上的实际方法名。"""
+        candidates = [action_name]
+        if action_name.startswith("auto-"):
+            candidates.append(action_name[5:])
+        else:
+            candidates.append(f"auto-{action_name}")
+        for candidate in candidates:
+            mapping = self._action_value_mappings.get(candidate)
+            if isinstance(mapping, dict) and mapping.get("method_name"):
+                return mapping["method_name"]
+        return action_name[5:] if action_name.startswith("auto-") else action_name
+
     def get_real_function(self, instance, attr_name):
         if hasattr(instance.__class__, attr_name):
             obj = getattr(instance.__class__, attr_name)
@@ -2003,14 +2229,111 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             obj = getattr(instance, attr_name)
             return obj, get_type_hints(obj)
 
+    def register_job_context(
+        self,
+        job_id: str,
+        task_id: str,
+        action_name: str,
+        trace_context: Optional[Dict[str, str]] = None,
+        logical_job_id: str = "",
+    ) -> None:
+        """按 transport UUID 注册原任务上下文，供设备侧 tracing 使用。"""
+
+        if not job_id:
+            return
+        with self._job_contexts_lock:
+            context: Dict[str, Any] = {
+                "job_id": logical_job_id or job_id,
+                "task_id": task_id,
+                "action_name": action_name,
+            }
+            if trace_context:
+                context["trace_context"] = dict(trace_context)
+            self._job_contexts[job_id] = context
+
+    def _consume_job_context(self, goal_handle: ServerGoalHandle, action_name: str) -> Dict[str, Any]:
+        job_id = ""
+        try:
+            job_id = str(uuid.UUID(bytes=bytes(goal_handle.goal_id.uuid)))
+        except (AttributeError, TypeError, ValueError):
+            pass
+        with self._job_contexts_lock:
+            context = self._job_contexts.pop(job_id, {}) if job_id else {}
+        return {
+            "job_id": context.get("job_id", job_id),
+            "task_id": context.get("task_id", ""),
+            "action_name": context.get("action_name", action_name),
+            "trace_context": context.get("trace_context") or {},
+        }
+
+    def _resolve_runtime_error_policy(
+        self,
+        action_name: str,
+        action_value_mapping: Dict[str, Any],
+        action_func,
+        action_kwargs: Dict[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Resolve policy from the real business action, including JSON command routes."""
+
+        policy = getattr(action_func, "_action_error_policy", None)
+        report_action_name = action_name
+        if action_name in {"_execute_driver_command", "_execute_driver_command_async"}:
+            try:
+                command = json.loads(action_kwargs.get("string", ""))
+                report_action_name = str(command["function_name"])
+                method_name = self._resolve_driver_method_name(report_action_name)
+                real_func = getattr(self.driver_instance, method_name)
+                policy = getattr(real_func, "_action_error_policy", None)
+                if policy is None:
+                    mapping = self._action_value_mappings.get(
+                        report_action_name
+                    ) or self._action_value_mappings.get(f"auto-{report_action_name}")
+                    if isinstance(mapping, dict):
+                        policy = mapping.get("error_policy")
+            except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                policy = None
+        if policy is None:
+            policy = action_value_mapping.get("error_policy")
+        return policy, report_action_name
+
+    def _resolve_report_action_name(
+        self,
+        action_name: str,
+        action_kwargs: Dict[str, Any],
+    ) -> str:
+        """解析 JSON command 实际调用的业务动作名，供 Host 匹配注册表。"""
+
+        if action_name in {"_execute_driver_command", "_execute_driver_command_async"}:
+            try:
+                command = json.loads(action_kwargs.get("string", ""))
+                return str(command["function_name"])
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                pass
+        return action_name
+
+    def handle_action_error_decision(
+        self,
+        decision_id: str,
+        job_id: str,
+        decision: Dict[str, Any],
+    ) -> bool:
+        """兼容旧调用形状；设备节点不再接收或执行异常决策。"""
+
+        return False
+
     def _create_execute_callback(self, action_name, action_value_mapping):
         """创建动作执行回调函数"""
 
-        async def execute_callback(goal_handle: ServerGoalHandle):
+        async def _execute_callback_impl(
+            goal_handle: ServerGoalHandle, job_context: Dict[str, Any]
+        ):
             # 初始化结果信息变量
             execution_error = ""
+            execution_exception: Optional[BaseException] = None
             execution_success = False
             action_return_value = None
+            execution_suc_type = SUCCESS_TYPE_NORMAL
+            execution_error_info = None
 
             #####    self.lab_logger().info(f"执行动作: {action_name}")
             goal = goal_handle.request
@@ -2031,11 +2354,17 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     1
                 ]
             else:
-                ACTION, action_paramtypes = self.get_real_function(self.driver_instance, action_name)
+                method_name = action_value_mapping.get("method_name") or action_name
+                ACTION, action_paramtypes = self.get_real_function(self.driver_instance, method_name)
 
             action_kwargs = convert_from_ros_msg_with_mapping(goal, action_value_mapping["goal"])
             self.lab_logger().debug(f"任务 {ACTION.__name__} 接收到原始目标: {str(action_kwargs)[:1000]}")
             self.lab_logger().trace(f"任务 {ACTION.__name__} 接收到原始目标: {action_kwargs}")
+            report_action_name = self._resolve_report_action_name(
+                action_name,
+                action_kwargs,
+            )
+
             error_skip = False
             # 向Host查询物料当前状态，如果是host本身的增加物料的请求，则直接跳过
             if action_name not in ["create_resource_detailed", "create_resource"]:
@@ -2052,18 +2381,21 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                             queried_resources: list = [None] * len(resource_inputs)
                             uuid_indices: list[tuple[int, str, dict]] = []  # (index, uuid, resource_data)
 
-                            # 第一遍：处理没有uuid的资源，收集有uuid的资源信息
+                            # 第一遍：空 Resource 是 ROS 为可选参数生成的占位符，
+                            # 保留原值交给驱动，不能拿空 id 请求后端。
                             for idx, resource_data in enumerate(resource_inputs):
-                                unilabos_uuid = resource_data.get("data", {}).get("unilabos_uuid")
-                                if unilabos_uuid is None:
+                                identity = _resource_lookup_identity(resource_data)
+                                if identity is None:
+                                    queried_resources[idx] = resource_data
+                                elif identity[0] == "id":
                                     plr_resource = await self.get_resource_with_dir(
-                                        resource_id=resource_data["id"], with_children=True
+                                        resource_id=identity[1], with_children=True
                                     )
                                     if "sample_id" in resource_data:
                                         plr_resource.unilabos_extra[EXTRA_SAMPLE_UUID] = resource_data["sample_id"]
                                     queried_resources[idx] = plr_resource
                                 else:
-                                    uuid_indices.append((idx, unilabos_uuid, resource_data))
+                                    uuid_indices.append((idx, identity[1], resource_data))
 
                             # 第二遍：批量查询有uuid的资源
                             if uuid_indices:
@@ -2081,20 +2413,24 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                             # 通过资源跟踪器获取本地实例
                             final_resources = queried_resources if is_sequence else queried_resources[0]
                             if not is_sequence:
-                                plr = self.resource_tracker.figure_resource(
-                                    {"name": final_resources.name}, try_mode=False
-                                )
-                                # 保留unilabos_extra
-                                if hasattr(final_resources, "unilabos_extra") and hasattr(plr, "unilabos_extra"):
-                                    plr.unilabos_extra = getattr(final_resources, "unilabos_extra", {}).copy()
-                                final_resources = plr
+                                if not isinstance(final_resources, dict):
+                                    plr = self.resource_tracker.figure_resource(
+                                        {"name": final_resources.name}, try_mode=False
+                                    )
+                                    # 保留unilabos_extra
+                                    if hasattr(final_resources, "unilabos_extra") and hasattr(plr, "unilabos_extra"):
+                                        plr.unilabos_extra = getattr(final_resources, "unilabos_extra", {}).copy()
+                                    final_resources = plr
                             else:
                                 new_resources = []
                                 for res in queried_resources:
-                                    plr = self.resource_tracker.figure_resource({"name": res.name}, try_mode=False)
-                                    if hasattr(res, "unilabos_extra") and hasattr(plr, "unilabos_extra"):
-                                        plr.unilabos_extra = getattr(res, "unilabos_extra", {}).copy()
-                                    new_resources.append(plr)
+                                    if isinstance(res, dict):
+                                        new_resources.append(res)
+                                    else:
+                                        plr = self.resource_tracker.figure_resource({"name": res.name}, try_mode=False)
+                                        if hasattr(res, "unilabos_extra") and hasattr(plr, "unilabos_extra"):
+                                            plr.unilabos_extra = getattr(res, "unilabos_extra", {}).copy()
+                                        new_resources.append(plr)
                                 final_resources = new_resources
                             action_kwargs[k] = final_resources
 
@@ -2102,6 +2438,7 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                             self.lab_logger().error(f"{action_name} 物料实例获取失败: {e}\n{traceback.format_exc()}")
                             error_skip = True
                             execution_error = traceback.format_exc()
+                            execution_exception = e
                             break
 
             time_start = time.time()
@@ -2114,14 +2451,15 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                         self.lab_logger().trace(f"异步执行动作 {ACTION}")
 
                         def _handle_future_exception(fut: Future):
-                            nonlocal execution_error, execution_success, action_return_value
+                            nonlocal execution_error, execution_exception, execution_success, action_return_value
                             try:
                                 action_return_value = fut.result()
                                 if isinstance(action_return_value, BaseException):
                                     raise action_return_value
                                 execution_success = True
-                            except Exception as _:
+                            except Exception as exc:
                                 execution_error = traceback.format_exc()
+                                execution_exception = exc
                                 error(
                                     f"异步任务 {ACTION.__name__} 报错了\n{traceback.format_exc()}\n原始输入：{str(action_kwargs)[:1000]}"
                                 )
@@ -2133,19 +2471,23 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                         future.add_done_callback(_handle_future_exception)
                     except Exception as e:
                         execution_error = traceback.format_exc()
+                        execution_exception = e
                         execution_success = False
                         self.lab_logger().error(f"创建异步任务失败: {traceback.format_exc()}")
                 else:
                     self.lab_logger().trace(f"同步执行动作 {ACTION}")
-                    future = self._executor.submit(ACTION, **action_kwargs)
+                    future = submit_with_context(
+                        self._executor, ACTION, **action_kwargs
+                    )
 
                     def _handle_future_exception(fut: Future):
-                        nonlocal execution_error, execution_success, action_return_value
+                        nonlocal execution_error, execution_exception, execution_success, action_return_value
                         try:
                             action_return_value = fut.result()
                             execution_success = True
-                        except Exception as _:
+                        except Exception as exc:
                             execution_error = traceback.format_exc()
+                            execution_exception = exc
                             error(
                                 f"同步任务 {ACTION.__name__} 报错了\n{traceback.format_exc()}\n原始输入：{str(action_kwargs)[:1000]}"
                             )
@@ -2227,9 +2569,46 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                         execution_error = "".join(execution_error)
                     execution_success = False
                     action_return_value = _raw_result
+                    execution_exception = _raw_result
                 elif not execution_error:
-                    execution_success = True
                     action_return_value = _raw_result
+                    execution_success = not _native_driver_result_failed(
+                        action_name, action_type, _raw_result
+                    )
+                    if not execution_success:
+                        execution_error = (
+                            "driver returned an unsuccessful native action result: "
+                            f"{_raw_result!r}"
+                        )
+
+                if isinstance(_raw_result, BaseException):
+                    execution_error_info = {
+                        "action_name": report_action_name,
+                        "exception_type": type(_raw_result).__name__,
+                        "exception_mro": [
+                            error_class.__name__
+                            for error_class in type(_raw_result).__mro__
+                        ],
+                        "error_message": str(_raw_result),
+                        "traceback": execution_error,
+                    }
+                    category = getattr(_raw_result, "category", None)
+                    severity = getattr(_raw_result, "severity", None)
+                    if category is not None:
+                        execution_error_info["category"] = str(
+                            getattr(category, "value", category)
+                        )
+                    if severity is not None:
+                        execution_error_info["severity"] = str(
+                            getattr(severity, "value", severity)
+                        )
+                elif not execution_success and execution_error_info is None:
+                    # P0-2：suc:false（无 Python 异常）也要产出 error_info，
+                    # 透传设备结构化错误或合成 ActionResultError，
+                    # 使其与异常路径走同一套 error_policy。
+                    execution_error_info = _coerce_device_error_info(
+                        report_action_name, _raw_result, execution_error
+                    )
 
             # 清理 feedback timer
             if _feedback_timer is not None:
@@ -2245,6 +2624,11 @@ class BaseROS2DeviceNode(Node, Generic[T]):
             # 执行失败时跳过物料状态更新
             if execution_error:
                 execution_success = False
+            if not execution_success and execution_error_info is None:
+                # 兜底（P0-2）：future 创建失败等旁路失败同样合成 error_info
+                execution_error_info = _coerce_device_error_info(
+                    report_action_name, None, execution_error
+                )
 
             # 向Host更新物料当前状态
             if not execution_error and action_name not in ["create_resource_detailed", "create_resource"]:
@@ -2254,6 +2638,16 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     self.lab_logger().info(f"更新资源状态: {k}")
                     # 仅当action_kwargs[k]不为None时尝试转换
                     akv = action_kwargs[k]  # 已经是完成转换的物料了
+                    if _is_blank_resource_placeholder(akv):
+                        continue
+                    if isinstance(akv, list):
+                        akv = [
+                            item
+                            for item in akv
+                            if not _is_blank_resource_placeholder(item)
+                        ]
+                        if not akv:
+                            continue
                     apv = action_paramtypes[k]
                     final_type = get_type_class(apv)
                     if final_type is None:
@@ -2308,11 +2702,65 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     setattr(
                         result_msg,
                         attr_name,
-                        get_result_info_str(execution_error, execution_success, action_return_value),
+                        get_result_info_str(
+                            execution_error,
+                            execution_success,
+                            action_return_value,
+                            suc_type=execution_suc_type,
+                            error_info=execution_error_info,
+                        ),
                     )
 
+            if execution_error:
+                if execution_exception is not None:
+                    record_exception(execution_exception)
+                else:
+                    add_event(
+                        "exception",
+                        {
+                            "exception.type": "ActionExecutionError",
+                            "exception.message": "action execution failed",
+                            "exception.stacktrace": execution_error,
+                            "exception.escaped": True,
+                        },
+                    )
+                    set_error("action execution failed")
+            else:
+                add_event(
+                    "action.completed",
+                    {
+                        "action.name": action_name,
+                        "action.success": execution_success,
+                        "action.success.type": execution_suc_type,
+                    },
+                )
             self.lab_logger().trace(f"动作 {action_name} 完成并返回结果")
             return result_msg
+
+        async def execute_callback(goal_handle: ServerGoalHandle):
+            job_context = self._consume_job_context(goal_handle, action_name)
+            parent = extract_trace_context(job_context)
+            action_span = start_detached_span(
+                "action.execute",
+                kind="consumer",
+                parent_context=parent,
+                attributes={
+                    "workflow.job.uuid": job_context.get("job_id", ""),
+                    "workflow.task.uuid": job_context.get("task_id", ""),
+                    "device.name": self.device_id,
+                    "action.name": job_context.get("action_name", action_name),
+                },
+            )
+            try:
+                return await await_with_context(
+                    action_span.context,
+                    _execute_callback_impl(goal_handle, job_context),
+                )
+            except BaseException as exc:
+                action_span.fail(exc)
+                raise
+            finally:
+                action_span.end()
 
         return execute_callback
 
@@ -2327,7 +2775,8 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     f"执行动作时JSON/YAML解析失败: \n{ex}\n{ex2}\n原内容: {string}\n{traceback.format_exc()}"
                 )
         try:
-            function_name = target["function_name"]
+            action_name = target["function_name"]
+            function_name = self._resolve_driver_method_name(action_name)
             function_args = target["function_args"]
             # 获取 unilabos 系统参数
             unilabos_param: Dict[str, Any] = target[JSON_UNILABOS_PARAM]
@@ -2508,7 +2957,8 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     f"执行动作时JSON/YAML解析失败: \n{ex}\n{ex2}\n原内容: {string}\n{traceback.format_exc()}"
                 )
         try:
-            function_name = target["function_name"]
+            action_name = target["function_name"]
+            function_name = self._resolve_driver_method_name(action_name)
             function_args = target["function_args"]
             # 获取 unilabos 系统参数
             unilabos_param: Dict[str, Any] = target.get(JSON_UNILABOS_PARAM, {})
@@ -2662,9 +3112,10 @@ class ROS2DeviceNode:
     @staticmethod
     async def safe_task_wrapper(trace_callback, func, **kwargs):
         try:
+            result = await func(**kwargs)
             if callable(trace_callback):
-                trace_callback(await func(**kwargs))
-            return await func(**kwargs)
+                trace_callback(result)
+            return result
         except Exception as e:
             if callable(trace_callback):
                 trace_callback(e)
@@ -2681,9 +3132,19 @@ class ROS2DeviceNode:
                 error(f"异步任务 {func.__name__} 获取结果失败")
                 error(traceback.format_exc())
 
-        future = rclpy.get_global_executor().create_task(
-            ROS2DeviceNode.safe_task_wrapper(inner_trace_callback, func, **kwargs)
-        )
+        trace_context = capture_context()
+
+        async def _run_with_trace_context():
+            # rclpy executor 可能在不同 Python Context 中逐步推进同一协程；
+            # 每一步单独 attach/detach，避免跨 Context 重置 token。
+            return await await_with_context(
+                trace_context,
+                ROS2DeviceNode.safe_task_wrapper(
+                    inner_trace_callback, func, **kwargs
+                ),
+            )
+
+        future = rclpy.get_global_executor().create_task(_run_with_trace_context())
         if trace_error:
             future.add_done_callback(_handle_future_exception)
         return future

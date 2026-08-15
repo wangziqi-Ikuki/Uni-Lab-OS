@@ -6,7 +6,7 @@ import logging
 
 from unilabos.registry.decorators import topic_config
 if TYPE_CHECKING:
-    from unilabos.ros.nodes.base_device_node import BaseROS2DeviceNode
+    from unilabos.device_runtime.node import DeviceNode
 
 
 class VirtualPumpMode(Enum):
@@ -18,7 +18,7 @@ class VirtualPumpMode(Enum):
 class VirtualTransferPump:
     """虚拟转移泵类 - 模拟泵的基本功能，无需实际硬件 🚰"""
 
-    _ros_node: "BaseROS2DeviceNode"
+    _ros_node: "DeviceNode"
 
     def __init__(self, device_id: str = None, config: dict = None, **kwargs):
         """
@@ -61,7 +61,7 @@ class VirtualTransferPump:
         )
         print(f"📊 最大容量: {self.max_volume}mL | 端口: {self.port}")
 
-    def post_init(self, ros_node: "BaseROS2DeviceNode"):
+    def post_init(self, ros_node: "DeviceNode"):
         self._ros_node = ros_node
 
     async def initialize(self) -> bool:
@@ -168,6 +168,8 @@ class VirtualTransferPump:
             # 验证并转换参数
             target_position = float(position)
             velocity = float(max_velocity) if max_velocity is not None else self._max_velocity
+            if velocity <= 0:
+                velocity = self._max_velocity
 
             # 限制位置在有效范围内
             target_position = max(0.0, min(float(self.max_volume), target_position))
@@ -351,7 +353,21 @@ class VirtualTransferPump:
         """排液操作 📤"""
         await self.push_plunger(volume, velocity)
 
-    async def transfer(self, volume: float, aspirate_velocity: float = None, dispense_velocity: float = None):
+    async def transfer(
+        self,
+        volume: float = 0.0,
+        aspirate_velocity: float = None,
+        dispense_velocity: float = None,
+        from_vessel: str = "",
+        to_vessel: str = "",
+        amount: str = "",
+        time: float = 0.0,
+        viscous: bool = False,
+        rinsing_solvent: str = "",
+        rinsing_volume: float = 0.0,
+        rinsing_repeats: int = 0,
+        solid: bool = False,
+    ):
         """转移操作（先吸后排） 🔄"""
         self.logger.info(f"🔄 开始转移操作: {volume:.2f}mL")
 

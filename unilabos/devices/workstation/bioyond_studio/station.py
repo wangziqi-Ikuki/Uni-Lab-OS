@@ -15,11 +15,17 @@ from pathlib import Path
 from unilabos.devices.workstation.workstation_base import WorkstationBase, ResourceSynchronizer
 from unilabos.devices.workstation.bioyond_studio.bioyond_rpc import BioyondV1RPC
 from unilabos.registry.placeholder_type import ResourceSlot, DeviceSlot
+from unilabos.resources.bioyond.state import get_bioyond_state
+from unilabos.resources.extra_keys import EXTRA_UPDATE_RESOURCE_SITE
+from unilabos.resources.state_keys import (
+    STATE_BIOYOND_MATERIAL_ID,
+    STATE_BIOYOND_MATERIAL_NAME,
+)
 from unilabos.resources.warehouse import WareHouse
 from unilabos.utils.log import logger
 from unilabos.resources.graphio import resource_bioyond_to_plr, resource_plr_to_bioyond
 
-from unilabos.ros.nodes.base_device_node import ROS2DeviceNode, BaseROS2DeviceNode
+from unilabos.ros.nodes.base_device_node import BaseROS2DeviceNode
 from unilabos.ros.nodes.presets.workstation import ROS2WorkstationNode
 from unilabos.ros.msgs.message_converter import convert_to_ros_msg, Float64, String
 from pylabrobot.resources.resource import Resource as ResourcePLR
@@ -200,7 +206,8 @@ class BioyondResourceSynchronizer(ResourceSynchronizer):
 
             # 获取物料的 Bioyond ID
             extra_info = getattr(resource, "unilabos_extra", {})
-            material_bioyond_id = extra_info.get("material_bioyond_id")
+            bioyond_state = get_bioyond_state(resource)
+            material_bioyond_id = bioyond_state.get(STATE_BIOYOND_MATERIAL_ID)
 
             # 🔥 查询所有物料，用于获取物料当前位置等信息
             existing_materials = []
@@ -234,8 +241,7 @@ class BioyondResourceSynchronizer(ResourceSynchronizer):
                         mat_type = mat.get("typeName", "未知")
                         logger.info(f"✅ 找到物料 {resource.name} ({mat_type}) 的 Bioyond ID: {material_bioyond_id[:8]}...")
                         # 保存 ID 到资源对象
-                        extra_info["material_bioyond_id"] = material_bioyond_id
-                        setattr(resource, "unilabos_extra", extra_info)
+                        bioyond_state[STATE_BIOYOND_MATERIAL_ID] = material_bioyond_id
                         break
 
                 if not material_bioyond_id:
@@ -243,7 +249,7 @@ class BioyondResourceSynchronizer(ResourceSynchronizer):
                     logger.info(f"[同步→Bioyond] 这是一个新物料，将创建并入库到 Bioyond 系统")
 
             # 检查是否有位置更新请求
-            update_site = extra_info.get("update_resource_site")
+            update_site = extra_info.get(EXTRA_UPDATE_RESOURCE_SITE)
 
             if not update_site:
                 logger.debug(f"[同步→Bioyond] 物料 {resource.name} 无位置更新请求，跳过同步")
@@ -373,8 +379,7 @@ class BioyondResourceSynchronizer(ResourceSynchronizer):
                 logger.info(f"✅ [同步→Bioyond] 物料添加成功，Bioyond ID: {material_id[:8]}...")
 
                 # 保存新创建的物料 ID 到资源对象
-                extra_info["material_bioyond_id"] = material_id
-                setattr(resource, "unilabos_extra", extra_info)
+                bioyond_state[STATE_BIOYOND_MATERIAL_ID] = material_id
 
             # 第4步：物料入库前先检查目标库位是否被占用
             if location_info:
@@ -548,8 +553,8 @@ class BioyondResourceSynchronizer(ResourceSynchronizer):
             logger.info(f"[创建物料] 开始创建物料: {resource.name}")
 
             # 检查是否已经有 Bioyond ID
-            extra_info = getattr(resource, "unilabos_extra", {})
-            material_bioyond_id = extra_info.get("material_bioyond_id")
+            bioyond_state = get_bioyond_state(resource)
+            material_bioyond_id = bioyond_state.get(STATE_BIOYOND_MATERIAL_ID)
 
             if material_bioyond_id:
                 logger.info(f"[创建物料] 物料 {resource.name} 已存在 (ID: {material_bioyond_id[:8]}...)，跳过创建")
@@ -586,8 +591,7 @@ class BioyondResourceSynchronizer(ResourceSynchronizer):
             logger.info(f"✅ [创建物料] 物料创建成功，ID: {material_id[:8]}...")
 
             # 保存 Bioyond ID 到资源对象
-            extra_info["material_bioyond_id"] = material_id
-            setattr(resource, "unilabos_extra", extra_info)
+            bioyond_state[STATE_BIOYOND_MATERIAL_ID] = material_id
 
             return material_id
 
@@ -614,7 +618,7 @@ class BioyondResourceSynchronizer(ResourceSynchronizer):
 
             # 获取目标库位信息
             extra_info = getattr(resource, "unilabos_extra", {})
-            update_site = extra_info.get("update_resource_site")
+            update_site = extra_info.get(EXTRA_UPDATE_RESOURCE_SITE)
 
             if not update_site:
                 logger.warning(f"[物料入库] 物料 {resource.name} 没有指定目标库位，跳过入库")
@@ -833,7 +837,7 @@ class BioyondWorkstation(WorkstationBase):
         # 注意：如果有从 Bioyond 同步的物料，它们已经被放置到 warehouse 中了
         # 所以只需要上传 deck，物料会作为 warehouse 的 children 一起上传
         logger.info("正在上传 deck（包括 warehouses 和物料）到云端...")
-        ROS2DeviceNode.run_async_func(self._ros_node.update_resource, True, **{
+        self._ros_node.run_async_func(self._ros_node.update_resource, True, **{
             "resources": [self.deck]
         })
 
@@ -843,7 +847,7 @@ class BioyondWorkstation(WorkstationBase):
             self._synced_resources = []
 
     def transfer_resource_to_another(self, resource: List[ResourceSlot], mount_resource: List[ResourceSlot], sites: List[str], mount_device_id: DeviceSlot):
-        future = ROS2DeviceNode.run_async_func(self._ros_node.transfer_resource_to_another, True, **{
+        future = self._ros_node.run_async_func(self._ros_node.transfer_resource_to_another, True, **{
             "plr_resources": resource,
             "target_device_id": mount_device_id,
             "target_resources": mount_resource,
@@ -874,8 +878,8 @@ class BioyondWorkstation(WorkstationBase):
         for resource in resources:
             try:
                 # 🔍 检查资源是否已有 Bioyond ID
-                extra_info = getattr(resource, "unilabos_extra", {})
-                material_bioyond_id = extra_info.get("material_bioyond_id")
+                bioyond_state = get_bioyond_state(resource)
+                material_bioyond_id = bioyond_state.get(STATE_BIOYOND_MATERIAL_ID)
 
                 if material_bioyond_id:
                     # ⭐ 已有 Bioyond ID，说明 transfer 已经创建了物料
@@ -964,9 +968,9 @@ class BioyondWorkstation(WorkstationBase):
             logger.info(f"[resource_tree_remove] 🎯 开始处理资源出库: {resource.name}")
 
             # 获取资源的 Bioyond 信息
-            extra_info = getattr(resource, "unilabos_extra", {})
-            material_bioyond_id = extra_info.get("material_bioyond_id")
-            material_bioyond_name = extra_info.get("material_bioyond_name")  # ⭐ 原始 Bioyond 名称
+            bioyond_state = get_bioyond_state(resource)
+            material_bioyond_id = bioyond_state.get(STATE_BIOYOND_MATERIAL_ID)
+            material_bioyond_name = bioyond_state.get(STATE_BIOYOND_MATERIAL_NAME)  # ⭐ 原始 Bioyond 名称
 
             # ⭐ 优先使用保存的 Bioyond ID，避免重复查询
             if material_bioyond_id:

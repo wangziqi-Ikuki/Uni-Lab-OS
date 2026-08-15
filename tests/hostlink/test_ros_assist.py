@@ -1,64 +1,146 @@
+"""ROS 组网协助：信息构建与环境变量套用（含降级形态）。"""
+
 import pytest
 
 from unilabos.hostlink.ros_assist import (
     RosNetworkInfo,
     apply_ros_network_env,
     build_host_ros_info,
+    format_host_port,
+    parse_host_port,
     parse_host_target,
+    use_connected_host,
     validate_domain_id,
 )
 
 
-def test_host_policy_uses_domain_and_advertised_ip() -> None:
-    info = build_host_ros_info(
-        host_ip="10.20.0.5",
-        domain_id=37,
-        discovery_range="OFF",
-        environ={},
-    )
-    assert info.domain_id == 37
-    assert info.static_peers == ["10.20.0.5"]
-    assert info.automatic_discovery_range == "OFF"
+class TestBuildHostInfo:
+    def test_from_explicit_args(self):
+        info = build_host_ros_info(
+            host_ip="192.168.1.10",
+            domain_id=42,
+            discovery_range="OFF",
+            static_peers=["192.168.1.10", "192.168.1.11"],
+            environ={},
+        )
+        assert info.domain_id == 42
+        assert info.automatic_discovery_range == "OFF"
+        assert info.static_peers == ["192.168.1.10", "192.168.1.11"]
+
+    def test_fallback_to_host_environ(self):
+        env = {
+            "ROS_DOMAIN_ID": "7",
+            "ROS_AUTOMATIC_DISCOVERY_RANGE": "localhost",
+            "ROS_STATIC_PEERS": "10.0.0.1;10.0.0.2",
+            "ROS_DISCOVERY_SERVER": "10.0.0.1:11811",
+        }
+        info = build_host_ros_info(environ=env)
+        assert info.domain_id == 7
+        assert info.automatic_discovery_range == "LOCALHOST"
+        assert info.static_peers == ["10.0.0.1", "10.0.0.2"]
+        assert info.discovery_server == "10.0.0.1:11811"
+
+    def test_host_ip_becomes_default_static_peer(self):
+        info = build_host_ros_info(host_ip="192.168.9.9", environ={})
+        assert info.static_peers == ["192.168.9.9"]
+
+    def test_invalid_range_rejected(self):
+        with pytest.raises(ValueError):
+            build_host_ros_info(discovery_range="ULTRA", environ={})
 
 
-def test_slave_applies_host_policy_before_ros_init() -> None:
-    environ = {"ROS_DISCOVERY_SERVER": "stale:11811"}
-    applied = apply_ros_network_env(
-        RosNetworkInfo(
-            domain_id=12,
+class TestApplyEnv:
+    def test_degraded_unicast_form(self):
+        """降级形态：关闭组播自动发现，仅与 host 单播互发现。"""
+        env = {}
+        info = RosNetworkInfo(
+            domain_id=42, automatic_discovery_range="OFF", static_peers=["192.168.1.10"]
+        )
+        applied = apply_ros_network_env(info, environ=env)
+        assert env == applied == {
+            "ROS_DOMAIN_ID": "42",
+            "ROS_AUTOMATIC_DISCOVERY_RANGE": "OFF",
+            "ROS_STATIC_PEERS": "192.168.1.10",
+        }
+
+    def test_discovery_server_form(self):
+        env = {}
+        info = RosNetworkInfo(discovery_server="192.168.1.10:11811")
+        apply_ros_network_env(info, environ=env)
+        assert env == {"ROS_DISCOVERY_SERVER": "192.168.1.10:11811"}
+
+    def test_empty_info_touches_nothing(self):
+        env = {"ROS_DOMAIN_ID": "1"}
+        applied = apply_ros_network_env(RosNetworkInfo(), environ=env)
+        assert applied == {}
+        assert env == {"ROS_DOMAIN_ID": "1"}
+
+    def test_round_trip_serialization(self):
+        info = RosNetworkInfo(
+            domain_id=3,
             automatic_discovery_range="LOCALHOST",
-            static_peers=["10.0.0.8"],
-            discovery_server_disabled=True,
-        ),
-        environ,
+            static_peers=["a", "b"],
+            discovery_server="s:1",
+            discovery_server_managed=True,
+        )
+        assert RosNetworkInfo.from_dict(info.to_dict()) == info
+
+    def test_explicit_disable_removes_inherited_server(self):
+        env = {"ROS_DISCOVERY_SERVER": "old-host:11811", "KEEP": "yes"}
+        info = RosNetworkInfo(discovery_server_disabled=True)
+        assert apply_ros_network_env(info, environ=env) == {}
+        assert env == {"KEEP": "yes"}
+
+
+class TestDirectedEndpoint:
+    @pytest.mark.parametrize(
+        ("endpoint", "expected"),
+        [
+            ("host.local:7302", ("host.local", 7302)),
+            ("127.0.0.1:11811", ("127.0.0.1", 11811)),
+            ("[::1]:11811", ("::1", 11811)),
+        ],
     )
-    assert applied == {
-        "ROS_DOMAIN_ID": "12",
-        "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
-        "ROS_STATIC_PEERS": "10.0.0.8",
-    }
-    assert "ROS_DISCOVERY_SERVER" not in environ
+    def test_parse_host_port(self, endpoint, expected):
+        assert parse_host_port(endpoint) == expected
+
+    def test_format_ipv6_and_replace_advertised_host(self):
+        assert format_host_port("::1", 7302) == "[::1]:7302"
+        assert use_connected_host("192.168.50.99:7302", "10.0.0.8") == "10.0.0.8:7302"
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        ["", "host", "host:", ":7302", "host:0", "host:65536", "[::1]7302"],
+    )
+    def test_invalid_endpoint_is_rejected(self, endpoint):
+        with pytest.raises(ValueError):
+            parse_host_port(endpoint)
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("10.0.0.8", ("10.0.0.8", 7302)),
-        ("host.local:7400", ("host.local", 7400)),
-        ("[fe80::1]:7500", ("fe80::1", 7500)),
-        ("fe80::1", ("fe80::1", 7302)),
-    ],
-)
-def test_parse_host_target(value, expected) -> None:
-    assert parse_host_target(value, 7302) == expected
+class TestHostTargetAndDomain:
+    """CLI 侧宽松地址解析（端口可省略）与 domain id 范围校验。"""
 
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("10.0.0.8", ("10.0.0.8", 7302)),
+            ("host.local:7400", ("host.local", 7400)),
+            ("[fe80::1]:7500", ("fe80::1", 7500)),
+            ("fe80::1", ("fe80::1", 7302)),
+        ],
+    )
+    def test_parse_host_target(self, value, expected):
+        assert parse_host_target(value, 7302) == expected
 
-def test_parse_host_target_rejects_non_numeric_port() -> None:
-    with pytest.raises(ValueError, match="invalid HostNode address"):
-        parse_host_target("host.local:not-a-port", 7302)
+    def test_parse_host_target_rejects_non_numeric_port(self):
+        with pytest.raises(ValueError, match="invalid HostNode address"):
+            parse_host_target("host.local:not-a-port", 7302)
 
+    @pytest.mark.parametrize("value", [-1, 233])
+    def test_domain_id_portable_range(self, value: int):
+        with pytest.raises(ValueError, match="between 0 and 232"):
+            validate_domain_id(value)
 
-@pytest.mark.parametrize("value", [-1, 233])
-def test_domain_id_portable_range(value: int) -> None:
-    with pytest.raises(ValueError, match="between 0 and 232"):
-        validate_domain_id(value)
+    def test_domain_id_passthrough(self):
+        assert validate_domain_id(None) is None
+        assert validate_domain_id(62) == 62

@@ -1,0 +1,1171 @@
+"""由 Basic 驱动运行时与 HostLink 组成的无 ROS 分布式 backend。"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Optional
+
+from unilabos.basic.runtime import BasicRuntime
+from unilabos.config.config import BasicConfig, HostLinkConfig
+from unilabos.device_runtime.action import ActionCancelled, ActionContext
+from unilabos.device_runtime.resource import LocalResourceService, ResourceStore
+from unilabos.device_runtime.service import normalize_service_name
+from unilabos.device_runtime.topic import (
+    TopicEvent,
+    message_to_value,
+    normalize_topic,
+)
+from unilabos.hostlink.client import HostLinkClient, set_hostlink_client
+from unilabos.hostlink.protocol import ActionType, LinkError
+from unilabos.hostlink.resource import HostLinkResourceService
+from unilabos.hostlink.server import HostLinkServer, set_hostlink_server
+from unilabos.resources.resource_tracker import ResourceTreeSet
+from unilabos.utils import logger
+
+
+def to_wire_value(value: Any) -> Any:
+    """Convert driver values, including ROS messages, for HostLink JSON."""
+
+    return message_to_value(value)
+
+
+class HostLinkBackendRuntime:
+    """Run local Python drivers and expose Slave devices to one Host."""
+
+    def __init__(
+        self,
+        local: BasicRuntime,
+        *,
+        is_slave: bool,
+        resources_config: Optional[ResourceTreeSet] = None,
+    ) -> None:
+        self.local = local
+        self.is_slave = bool(is_slave)
+        self.resource_store = ResourceStore(resources_config)
+        self.server: Optional[HostLinkServer] = None
+        self.client: Optional[HostLinkClient] = None
+        self._started = False
+        self._actions: Dict[str, tuple[str, ActionContext]] = {}
+        self._action_callers: Dict[str, str] = {}
+        self._actions_lock = threading.Lock()
+        self._remote_topic_subscriptions: Dict[str, set[str]] = {}
+        self._remote_topic_lock = threading.Lock()
+        self._io_executor = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="hostlink-backend-io",
+        )
+        self._topic_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="hostlink-backend-topic",
+        )
+        if not self.is_slave:
+            self.local.set_resource_service(LocalResourceService(self.resource_store))
+        for node in self.local.devices.values():
+            node.set_action_router(self)
+            node.set_service_bus(self)
+        self.local.topic_bus.add_outbound_listener(self._on_local_topic)
+        self.local.topic_bus.add_subscription_listener(
+            self._on_local_subscription_change
+        )
+
+    def start(self) -> None:
+        if self._started:
+            return
+        if not HostLinkConfig.enable:
+            raise ValueError("hostlink backend 不能与 --disable-hostlink 同时使用")
+        try:
+            if self.is_slave:
+                self._start_slave()
+                self.local.start()
+                if self.client is not None:
+                    self.client.configure_device_descriptors(self.local.descriptors())
+                self._connect_slave()
+            else:
+                self.local.start()
+                self._start_host()
+        except Exception:
+            self.stop()
+            raise
+        self._started = True
+
+    def _start_host(self) -> None:
+        self.server = HostLinkServer(
+            bind=HostLinkConfig.bind,
+            port=HostLinkConfig.port,
+            heartbeat_timeout=HostLinkConfig.heartbeat_timeout,
+            request_timeout=HostLinkConfig.request_timeout,
+        )
+        self.server.hello_payload = {
+            "backend": "hostlink",
+            "role": "host",
+            "devices": self.local.descriptors(),
+        }
+        self.server.register_handler(
+            ActionType.ACTION_FEEDBACK,
+            self._handle_action_feedback,
+        )
+        self.server.register_handler(
+            ActionType.ACTION_CANCEL,
+            self._handle_peer_action_cancel,
+        )
+        self.server.register_handler(
+            ActionType.RESOURCE_UPDATE,
+            self._handle_resource_update,
+        )
+        self.server.register_handler(
+            ActionType.RESOURCE_GET,
+            self._handle_resource_get,
+        )
+        self.server.register_handler(
+            ActionType.DEVICE_CALL,
+            self._handle_peer_device_call,
+        )
+        self.server.register_handler(
+            ActionType.SERVICE_CALL,
+            self._handle_peer_service_call,
+        )
+        self.server.register_handler(
+            ActionType.TOPIC_PUBLISH,
+            self._handle_topic_publish,
+        )
+        self.server.register_handler(
+            ActionType.TOPIC_SUBSCRIBE,
+            self._handle_topic_subscribe,
+        )
+        self.server.register_handler(
+            ActionType.TOPIC_UNSUBSCRIBE,
+            self._handle_topic_unsubscribe,
+        )
+        self.server.start()
+        set_hostlink_server(self.server)
+        logger.info(
+            "[HostLink backend] Host 已启动：%s:%d，本地设备=%s",
+            HostLinkConfig.bind,
+            self.server.port,
+            sorted(self.local.devices),
+        )
+
+    def _start_slave(self) -> None:
+        host = str(HostLinkConfig.host or "").strip()
+        if not host:
+            raise ValueError(
+                "hostlink backend 的 Slave 必须通过 --host-node-ip 指定 Host"
+            )
+        self.client = HostLinkClient(
+            host=host,
+            port=HostLinkConfig.port,
+            machine_name=BasicConfig.machine_name,
+            heartbeat_interval=HostLinkConfig.heartbeat_interval,
+            connect_timeout=HostLinkConfig.connect_timeout,
+            request_timeout=HostLinkConfig.request_timeout,
+            device_descriptors=self.local.descriptors(),
+            heartbeat_payload_provider=self._heartbeat_payload,
+            on_status_change=self._on_client_status_change,
+        )
+        self.client.register_handler(ActionType.DEVICE_CALL, self._handle_device_call)
+        self.client.register_handler(
+            ActionType.SERVICE_CALL,
+            self._handle_service_call,
+        )
+        self.client.register_handler(
+            ActionType.DEVICE_STATE,
+            self._handle_device_state,
+        )
+        self.client.register_handler(
+            ActionType.ACTION_CANCEL,
+            self._handle_action_cancel,
+        )
+        self.client.register_handler(
+            ActionType.ACTION_FEEDBACK,
+            self._handle_incoming_action_feedback,
+        )
+        self.client.register_handler(
+            ActionType.TOPIC_DELIVER,
+            self._handle_topic_deliver,
+        )
+        self.local.set_resource_service(HostLinkResourceService(self.client))
+        for node in self.local.devices.values():
+            node.add_status_listener(self._on_local_status)
+        set_hostlink_client(self.client)
+
+    def _connect_slave(self) -> None:
+        client = self.client
+        if client is None:
+            raise RuntimeError("HostLink Slave client 尚未创建")
+        host = str(HostLinkConfig.host or "").strip()
+        if BasicConfig.slave_no_host:
+            client.start()
+        elif not client.connect_blocking(HostLinkConfig.connect_timeout):
+            raise LinkError(f"无法连接 HostLink Host：{host}:{HostLinkConfig.port}")
+        else:
+            self._sync_initial_resources()
+        logger.info(
+            "[HostLink backend] Slave 已启动：Host=%s:%d，本地设备=%s",
+            host,
+            HostLinkConfig.port,
+            sorted(self.local.devices),
+        )
+
+    def register_service(
+        self,
+        name: str,
+        callback: Any,
+        *,
+        owner_device_id: str,
+    ) -> None:
+        self.local.service_bus.register_service(
+            name,
+            callback,
+            owner_device_id=owner_device_id,
+        )
+
+    def unregister_service(
+        self,
+        name: str,
+        *,
+        owner_device_id: str,
+    ) -> None:
+        self.local.service_bus.unregister_service(
+            name,
+            owner_device_id=owner_device_id,
+        )
+
+    @staticmethod
+    def _service_target(name: str) -> str:
+        parts = normalize_service_name(name).strip("/").split("/")
+        if len(parts) >= 3 and parts[0] == "devices":
+            return parts[1]
+        return ""
+
+    def has_service(self, name: str) -> bool:
+        normalized = normalize_service_name(name)
+        if self.local.service_bus.has_service(normalized):
+            return True
+        target = self._service_target(normalized)
+        if not target:
+            return False
+        if self.server is not None:
+            remote = self.server.devices(online_only=True).get(target)
+            descriptor = (remote or {}).get("device") or {}
+            return normalized in descriptor.get("services", [])
+        if self.client is not None:
+            for descriptor in self.client.hello_info.get("devices") or []:
+                if descriptor.get("id") == target:
+                    return normalized in descriptor.get("services", [])
+        return False
+
+    def call_service(
+        self,
+        name: str,
+        request: Any,
+        *,
+        caller_device_id: str = "",
+        timeout: Optional[float] = None,
+    ) -> Any:
+        normalized = normalize_service_name(name)
+        if self.local.service_bus.has_service(normalized):
+            return self.local.service_bus.call_service(
+                normalized,
+                request,
+                caller_device_id=caller_device_id,
+                timeout=timeout,
+            )
+        target = self._service_target(normalized)
+        if not target:
+            raise KeyError(f"未知 HostLink service：{normalized}")
+        payload = {
+            "caller_device_id": str(caller_device_id),
+            "service": normalized,
+            "request": to_wire_value(request),
+        }
+        if self.server is not None:
+            response = self.server.request_device(
+                target,
+                ActionType.SERVICE_CALL,
+                payload,
+                timeout,
+            )
+        elif self.client is not None:
+            response = self.client.request(
+                ActionType.SERVICE_CALL,
+                payload,
+                timeout,
+            )
+        else:
+            raise KeyError(f"未知 HostLink service：{normalized}")
+        return response.get("response") if isinstance(response, dict) else response
+
+    async def call_service_async(
+        self,
+        name: str,
+        request: Any,
+        *,
+        caller_device_id: str = "",
+        timeout: Optional[float] = None,
+    ) -> Any:
+        normalized = normalize_service_name(name)
+        if self.local.service_bus.has_service(normalized):
+            return await self.local.service_bus.call_service_async(
+                normalized,
+                request,
+                caller_device_id=caller_device_id,
+                timeout=timeout,
+            )
+        target = self._service_target(normalized)
+        if not target:
+            raise KeyError(f"未知 HostLink service：{normalized}")
+        payload = {
+            "caller_device_id": str(caller_device_id),
+            "service": normalized,
+            "request": to_wire_value(request),
+        }
+        if self.server is not None:
+            response = await self.server.request_device_async(
+                target,
+                ActionType.SERVICE_CALL,
+                payload,
+                timeout,
+            )
+        elif self.client is not None:
+            response = await self.client.request_async(
+                ActionType.SERVICE_CALL,
+                payload,
+                timeout,
+            )
+        else:
+            raise KeyError(f"未知 HostLink service：{normalized}")
+        return response.get("response") if isinstance(response, dict) else response
+
+    def _sync_initial_resources(self) -> None:
+        client = self.client
+        if client is None or not client.online:
+            return
+        device_ids = sorted(self.local.devices)
+        resource_uuids = [
+            node.resource_uuid
+            for node in self.local.devices.values()
+            if node.resource_uuid
+        ]
+        resources = self.resource_store.get_resources(resource_uuids)
+        if not resources.trees:
+            return
+        client.request(
+            ActionType.RESOURCE_UPDATE,
+            {
+                "device_ids": device_ids,
+                "resources": resources.dump(),
+                "initial": True,
+            },
+        )
+
+    def _heartbeat_payload(self) -> Dict[str, Any]:
+        return {"states": to_wire_value(self.local.snapshot_states())}
+
+    def _on_client_status_change(self, online: bool) -> None:
+        if not online:
+            return
+        try:
+            self._topic_executor.submit(self._register_topic_subscriptions)
+        except RuntimeError:
+            pass
+
+    def _register_topic_subscriptions(self) -> None:
+        client = self.client
+        if client is None or not client.online:
+            return
+        for topic in self.local.topic_bus.subscribed_topics():
+            try:
+                client.request(ActionType.TOPIC_SUBSCRIBE, {"topic": topic})
+            except LinkError:
+                return
+
+    def _on_local_subscription_change(self, topic: str, subscribed: bool) -> None:
+        if not self.is_slave:
+            return
+        client = self.client
+        if client is None or not client.online:
+            return
+        action_type = (
+            ActionType.TOPIC_SUBSCRIBE if subscribed else ActionType.TOPIC_UNSUBSCRIBE
+        )
+        try:
+            self._topic_executor.submit(
+                client.request,
+                action_type,
+                {"topic": topic},
+            )
+        except RuntimeError:
+            pass
+
+    def _on_local_topic(self, event: TopicEvent) -> None:
+        try:
+            if self.is_slave:
+                self._topic_executor.submit(self._send_topic_to_host, event)
+            else:
+                self._topic_executor.submit(self._forward_topic_to_slaves, event)
+        except RuntimeError:
+            pass
+
+    def _send_topic_to_host(self, event: TopicEvent) -> None:
+        client = self.client
+        if client is None or not client.online:
+            return
+        try:
+            client.request(ActionType.TOPIC_PUBLISH, {"event": event.to_wire()})
+        except LinkError:
+            logger.debug(
+                "[HostLink backend] topic publish failed while offline: %s",
+                event.topic,
+            )
+
+    def _forward_topic_to_slaves(
+        self,
+        event: TopicEvent,
+        *,
+        exclude_node_id: str = "",
+    ) -> None:
+        server = self.server
+        if server is None:
+            return
+        with self._remote_topic_lock:
+            interested = {
+                node_id
+                for node_id, topics in self._remote_topic_subscriptions.items()
+                if event.topic in topics and node_id != exclude_node_id
+            }
+        if not interested:
+            return
+        peers = {
+            str(peer.get("node_id") or ""): peer
+            for peer in server.peers()
+            if peer.get("online")
+        }
+        for node_id in interested:
+            peer = peers.get(node_id)
+            if peer is None:
+                continue
+            try:
+                server.request_peer(
+                    str(peer["addr"]),
+                    ActionType.TOPIC_DELIVER,
+                    {"event": event.to_wire()},
+                )
+            except LinkError:
+                logger.debug(
+                    "[HostLink backend] topic delivery failed: %s -> %s",
+                    event.topic,
+                    node_id,
+                )
+
+    @staticmethod
+    def _topic_from_data(data: Dict[str, Any]) -> str:
+        return normalize_topic(str(data.get("topic") or ""))
+
+    def _handle_topic_subscribe(
+        self,
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        topic = self._topic_from_data(data)
+        node_id = str(peer.get("node_id") or "")
+        if not node_id:
+            raise PermissionError("HostLink topic subscriber 缺少 Slave 身份")
+        with self._remote_topic_lock:
+            self._remote_topic_subscriptions.setdefault(node_id, set()).add(topic)
+        return {"accepted": True, "topic": topic}
+
+    def _handle_topic_unsubscribe(
+        self,
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        topic = self._topic_from_data(data)
+        node_id = str(peer.get("node_id") or "")
+        with self._remote_topic_lock:
+            topics = self._remote_topic_subscriptions.get(node_id)
+            if topics is not None:
+                topics.discard(topic)
+                if not topics:
+                    self._remote_topic_subscriptions.pop(node_id, None)
+        return {"accepted": True, "topic": topic}
+
+    def _handle_topic_publish(
+        self,
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        raw_event = data.get("event")
+        if not isinstance(raw_event, dict):
+            raise TypeError("topic.publish requires event")
+        event = TopicEvent.from_wire(raw_event)
+        owned = {str(item) for item in peer.get("device_ids") or []}
+        if event.publisher_device_id not in owned:
+            raise PermissionError(
+                f"Slave 未注册 topic 发布设备：{event.publisher_device_id!r}"
+            )
+        self.local.topic_bus.publish(event, forward=False)
+        try:
+            self._topic_executor.submit(
+                self._forward_topic_to_slaves,
+                event,
+                exclude_node_id=str(peer.get("node_id") or ""),
+            )
+        except RuntimeError:
+            pass
+        return {
+            "accepted": True,
+            "topic": event.topic,
+            "message_id": event.message_id,
+        }
+
+    def _handle_topic_deliver(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        raw_event = data.get("event")
+        if not isinstance(raw_event, dict):
+            raise TypeError("topic.deliver requires event")
+        event = TopicEvent.from_wire(raw_event)
+        self.local.topic_bus.publish(event, forward=False)
+        return {
+            "accepted": True,
+            "topic": event.topic,
+            "message_id": event.message_id,
+        }
+
+    def _on_local_status(self, device_id: str, name: str, value: Any) -> None:
+        client = self.client
+        if client is None or not client.online:
+            return
+        try:
+            self._io_executor.submit(
+                self._publish_status,
+                client,
+                device_id,
+                name,
+                value,
+            )
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _publish_status(
+        client: HostLinkClient,
+        device_id: str,
+        name: str,
+        value: Any,
+    ) -> None:
+        try:
+            client.request(
+                ActionType.DEVICE_STATE,
+                {
+                    "device_id": device_id,
+                    "state": {name: to_wire_value(value)},
+                },
+            )
+        except LinkError:
+            # 心跳会在重连后补发完整状态，这里不重放单字段通知。
+            pass
+
+    def _handle_service_call(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        name = normalize_service_name(str(data.get("service") or ""))
+        if not self.local.service_bus.has_service(name):
+            raise KeyError(f"当前 Slave 没有 service：{name}")
+        result = self.local.service_bus.call_service(
+            name,
+            data.get("request"),
+            caller_device_id=str(data.get("caller_device_id") or ""),
+        )
+        return {"service": name, "response": to_wire_value(result)}
+
+    def _handle_peer_service_call(
+        self,
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        caller_device_id = str(data.get("caller_device_id") or "").strip()
+        owned = {str(item) for item in peer.get("device_ids") or []}
+        if caller_device_id not in owned:
+            raise PermissionError(
+                f"Slave 未注册 service 调用设备：{caller_device_id!r}"
+            )
+        name = normalize_service_name(str(data.get("service") or ""))
+        result = self.call_service(
+            name,
+            data.get("request"),
+            caller_device_id=caller_device_id,
+        )
+        return {"service": name, "response": to_wire_value(result)}
+
+    def _handle_device_call(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        device_id = str(data.get("device_id") or "").strip()
+        action = str(data.get("action") or "").strip()
+        arguments = data.get("arguments")
+        if not device_id or not action:
+            raise ValueError("device.call requires device_id and action")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise TypeError("device.call arguments must be an object")
+        context = ActionContext(
+            action_id=str(data.get("action_id") or "") or ActionContext().action_id,
+            feedback_callback=self._send_action_feedback,
+        )
+        with self._actions_lock:
+            self._actions[context.action_id] = (device_id, context)
+        try:
+            result = self.local.call_action(
+                device_id,
+                action,
+                action_context=context,
+                **arguments,
+            )
+            status = "succeeded"
+        except ActionCancelled:
+            result = None
+            status = "cancelled"
+        finally:
+            with self._actions_lock:
+                self._actions.pop(context.action_id, None)
+        return {
+            "device_id": device_id,
+            "action": action,
+            "action_id": context.action_id,
+            "status": status,
+            "result": to_wire_value(result),
+            "state": to_wire_value(self.local.devices[device_id].snapshot_status()),
+        }
+
+    def _handle_peer_device_call(
+        self,
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        caller_device_id = str(data.get("caller_device_id") or "").strip()
+        owned = {str(item) for item in peer.get("device_ids") or []}
+        if caller_device_id not in owned:
+            raise PermissionError(f"Slave 未注册调用设备：{caller_device_id!r}")
+        device_id = str(data.get("device_id") or "").strip()
+        action = str(data.get("action") or "").strip()
+        arguments = data.get("arguments")
+        if not device_id or not action:
+            raise ValueError("device.call requires device_id and action")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise TypeError("device.call arguments must be an object")
+        action_id = str(data.get("action_id") or "") or ActionContext().action_id
+        peer_addr = str(peer.get("addr") or "")
+
+        def forward_feedback(
+            feedback_action_id: str,
+            feedback: Dict[str, Any],
+        ) -> None:
+            server = self.server
+            if server is None or not peer_addr:
+                return
+            try:
+                server.request_peer(
+                    peer_addr,
+                    ActionType.ACTION_FEEDBACK,
+                    {
+                        "action_id": feedback_action_id,
+                        "device_id": device_id,
+                        "feedback": to_wire_value(feedback),
+                    },
+                )
+            except LinkError:
+                logger.warning(
+                    "[HostLink backend] Action feedback 转发失败：%s",
+                    feedback_action_id,
+                )
+
+        context = ActionContext(
+            action_id=action_id,
+            feedback_callback=forward_feedback,
+        )
+        try:
+            result = self.call_action(
+                device_id,
+                action,
+                action_context=context,
+                **arguments,
+            )
+            status = "succeeded"
+        except ActionCancelled:
+            result = None
+            status = "cancelled"
+        return {
+            "device_id": device_id,
+            "action": action,
+            "action_id": action_id,
+            "status": status,
+            "result": to_wire_value(result),
+        }
+
+    def _send_action_feedback(
+        self,
+        action_id: str,
+        feedback: Dict[str, Any],
+    ) -> None:
+        client = self.client
+        if client is None:
+            return
+        with self._actions_lock:
+            active = self._actions.get(action_id)
+        device_id = active[0] if active is not None else ""
+        try:
+            client.request(
+                ActionType.ACTION_FEEDBACK,
+                {
+                    "action_id": action_id,
+                    "device_id": device_id,
+                    "feedback": to_wire_value(feedback),
+                },
+            )
+        except LinkError:
+            logger.warning(
+                "[HostLink backend] Action feedback 发送失败：%s",
+                action_id,
+            )
+
+    def _handle_action_feedback(
+        self,
+        data: Dict[str, Any],
+        _peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return self._deliver_action_feedback(data)
+
+    def _handle_incoming_action_feedback(
+        self,
+        data: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return self._deliver_action_feedback(data)
+
+    def _deliver_action_feedback(
+        self,
+        data: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        action_id = str(data.get("action_id") or "")
+        with self._actions_lock:
+            active = self._actions.get(action_id)
+        if active is None:
+            return {"accepted": False, "action_id": action_id}
+        feedback = data.get("feedback")
+        try:
+            active[1].publish_feedback(feedback if isinstance(feedback, dict) else {})
+        except Exception:  # noqa: BLE001 - feedback 回调不能中断远端动作
+            logger.exception(
+                "[HostLink backend] Action feedback 回调失败：%s",
+                action_id,
+            )
+        return {"accepted": True, "action_id": action_id}
+
+    def _handle_action_cancel(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        action_id = str(data.get("action_id") or "")
+        with self._actions_lock:
+            active = self._actions.get(action_id)
+        if active is None:
+            return {"accepted": False, "action_id": action_id}
+        active[1].request_cancel()
+        return {"accepted": True, "action_id": action_id}
+
+    def _handle_peer_action_cancel(
+        self,
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        caller_device_id = str(data.get("caller_device_id") or "")
+        owned = {str(item) for item in peer.get("device_ids") or []}
+        if caller_device_id not in owned:
+            raise PermissionError(
+                f"Slave 未注册取消动作的调用设备：{caller_device_id!r}"
+            )
+        action_id = str(data.get("action_id") or "")
+        return {
+            "accepted": self.cancel_action(action_id),
+            "action_id": action_id,
+        }
+
+    @staticmethod
+    def _validate_resource_owner(
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> None:
+        claimed = {
+            str(device_id)
+            for device_id in data.get("device_ids") or []
+            if str(device_id)
+        }
+        device_id = str(data.get("device_id") or "").strip()
+        if device_id:
+            claimed.add(device_id)
+        owned = {str(item) for item in peer.get("device_ids") or []}
+        if not claimed or not claimed.issubset(owned):
+            raise PermissionError(
+                f"Slave 只能更新自己注册的设备物料：{sorted(claimed)}"
+            )
+
+    def _handle_resource_update(
+        self,
+        data: Dict[str, Any],
+        peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        self._validate_resource_owner(data, peer)
+        raw_resources = data.get("resources")
+        if not isinstance(raw_resources, list):
+            raise TypeError("resource.update requires resources")
+        tree_set = ResourceTreeSet.load(raw_resources)
+        uuid_mapping = self.resource_store.apply_update(tree_set)
+        return {
+            "updated_trees": len(tree_set.trees),
+            "updated_nodes": len(tree_set.all_nodes),
+            "uuid_mapping": uuid_mapping,
+        }
+
+    def _handle_resource_get(
+        self,
+        data: Dict[str, Any],
+        _peer: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        raw_uuids = data.get("resources_uuid")
+        if not isinstance(raw_uuids, list):
+            raise TypeError("resource.get requires resources_uuid")
+        resources = self.resource_store.get_resources(
+            [str(item) for item in raw_uuids],
+            with_children=bool(data.get("with_children", True)),
+        )
+        return {"resources": resources.dump()}
+
+    def _handle_device_state(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        device_id = str(data.get("device_id") or "").strip()
+        states = self.local.snapshot_states()
+        if not device_id:
+            return {"states": to_wire_value(states)}
+        if device_id not in states:
+            raise KeyError(f"未知 HostLink 设备：{device_id}")
+        return {"device_id": device_id, "state": to_wire_value(states[device_id])}
+
+    def call_action(
+        self,
+        device_id: str,
+        action_name: str,
+        *,
+        action_context: Optional[ActionContext] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Call a local device, or route a Host call to an online Slave."""
+
+        device_id = str(device_id)
+        context = action_context or ActionContext()
+        if device_id in self.local.devices:
+            with self._actions_lock:
+                self._actions[context.action_id] = (device_id, context)
+            try:
+                return self.local.call_action(
+                    device_id,
+                    action_name,
+                    action_context=context,
+                    **kwargs,
+                )
+            finally:
+                with self._actions_lock:
+                    self._actions.pop(context.action_id, None)
+        if self.server is None:
+            raise KeyError(f"未知 HostLink 设备：{device_id}")
+        with self._actions_lock:
+            self._actions[context.action_id] = (device_id, context)
+        try:
+            response = self.server.call_device(
+                device_id,
+                action_name,
+                kwargs,
+                action_id=context.action_id,
+            )
+        finally:
+            with self._actions_lock:
+                self._actions.pop(context.action_id, None)
+        if isinstance(response, dict) and response.get("status") == "cancelled":
+            context.request_cancel()
+            raise ActionCancelled(f"action cancelled: {context.action_id}")
+        if isinstance(response, dict) and "result" in response:
+            return response["result"]
+        return response
+
+    async def call_action_async(
+        self,
+        device_id: str,
+        action_name: str,
+        *,
+        action_context: Optional[ActionContext] = None,
+        request_timeout: Optional[float] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Await a local or remote device action without blocking a thread."""
+
+        device_id = str(device_id)
+        context = action_context or ActionContext()
+        with self._actions_lock:
+            self._actions[context.action_id] = (device_id, context)
+        try:
+            if device_id in self.local.devices:
+                return await self.local.call_action_async(
+                    device_id,
+                    action_name,
+                    action_context=context,
+                    **kwargs,
+                )
+            if self.server is None:
+                raise KeyError(f"未知 HostLink 设备：{device_id}")
+            response = await self.server.call_device_async(
+                device_id,
+                action_name,
+                kwargs,
+                timeout=request_timeout,
+                action_id=context.action_id,
+            )
+        except asyncio.CancelledError:
+            context.request_cancel()
+            try:
+                await asyncio.shield(self.cancel_action_async(context.action_id))
+            except Exception as exc:  # noqa: BLE001 - cancellation must propagate
+                logger.warning(
+                    "[HostLink backend] 异步动作取消转发失败：%s (%s)",
+                    context.action_id,
+                    exc,
+                )
+            raise
+        finally:
+            with self._actions_lock:
+                self._actions.pop(context.action_id, None)
+        if isinstance(response, dict) and response.get("status") == "cancelled":
+            context.request_cancel()
+            raise ActionCancelled(f"action cancelled: {context.action_id}")
+        if isinstance(response, dict) and "result" in response:
+            return response["result"]
+        return response
+
+    def route_action(
+        self,
+        caller_device_id: str,
+        device_id: str,
+        action_name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        **options: Any,
+    ) -> Any:
+        target = self.local._normalize_device_id(device_id)
+        if target == caller_device_id:
+            raise ValueError("跨设备动作不能回调当前设备自身")
+        context = options.get("action_context")
+        if context is None and (
+            options.get("action_id") or options.get("feedback_callback")
+        ):
+            context = ActionContext(
+                action_id=str(options.get("action_id") or "")
+                or ActionContext().action_id,
+                feedback_callback=options.get("feedback_callback"),
+            )
+        if target in self.local.devices or self.server is not None:
+            return self.call_action(
+                target,
+                action_name,
+                action_context=context,
+                **dict(arguments or {}),
+            )
+        client = self.client
+        if client is None:
+            raise KeyError(f"未知 HostLink 设备：{target}")
+        context = context or ActionContext()
+        with self._actions_lock:
+            self._actions[context.action_id] = (target, context)
+            self._action_callers[context.action_id] = caller_device_id
+        try:
+            response = client.request(
+                ActionType.DEVICE_CALL,
+                {
+                    "caller_device_id": caller_device_id,
+                    "device_id": target,
+                    "action": action_name,
+                    "arguments": dict(arguments or {}),
+                    "action_id": context.action_id,
+                },
+                timeout=options.get("timeout"),
+            )
+        finally:
+            with self._actions_lock:
+                self._actions.pop(context.action_id, None)
+                self._action_callers.pop(context.action_id, None)
+        if isinstance(response, dict) and response.get("status") == "cancelled":
+            context.request_cancel()
+            raise ActionCancelled(f"action cancelled: {context.action_id}")
+        if isinstance(response, dict) and "result" in response:
+            return response["result"]
+        return response
+
+    async def route_action_async(
+        self,
+        caller_device_id: str,
+        device_id: str,
+        action_name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        **options: Any,
+    ) -> Any:
+        target = self.local._normalize_device_id(device_id)
+        if target == caller_device_id:
+            raise ValueError("跨设备动作不能回调当前设备自身")
+        context = options.get("action_context")
+        if context is None and (
+            options.get("action_id") or options.get("feedback_callback")
+        ):
+            context = ActionContext(
+                action_id=str(options.get("action_id") or "")
+                or ActionContext().action_id,
+                feedback_callback=options.get("feedback_callback"),
+            )
+        if target in self.local.devices or self.server is not None:
+            return await self.call_action_async(
+                target,
+                action_name,
+                action_context=context,
+                request_timeout=options.get("timeout"),
+                **dict(arguments or {}),
+            )
+        client = self.client
+        if client is None:
+            raise KeyError(f"未知 HostLink 设备：{target}")
+        context = context or ActionContext()
+        with self._actions_lock:
+            self._actions[context.action_id] = (target, context)
+            self._action_callers[context.action_id] = caller_device_id
+        try:
+            response = await client.request_async(
+                ActionType.DEVICE_CALL,
+                {
+                    "caller_device_id": caller_device_id,
+                    "device_id": target,
+                    "action": action_name,
+                    "arguments": dict(arguments or {}),
+                    "action_id": context.action_id,
+                },
+                timeout=options.get("timeout"),
+            )
+        except asyncio.CancelledError:
+            context.request_cancel()
+            try:
+                await asyncio.shield(self.cancel_action_async(context.action_id))
+            except Exception as exc:  # noqa: BLE001 - cancellation must propagate
+                logger.warning(
+                    "[HostLink backend] 异步动作取消转发失败：%s (%s)",
+                    context.action_id,
+                    exc,
+                )
+            raise
+        finally:
+            with self._actions_lock:
+                self._actions.pop(context.action_id, None)
+                self._action_callers.pop(context.action_id, None)
+        if isinstance(response, dict) and response.get("status") == "cancelled":
+            context.request_cancel()
+            raise ActionCancelled(f"action cancelled: {context.action_id}")
+        if isinstance(response, dict) and "result" in response:
+            return response["result"]
+        return response
+
+    def cancel_action(self, action_id: str) -> bool:
+        with self._actions_lock:
+            active = self._actions.get(str(action_id))
+        if active is None:
+            return False
+        device_id, context = active
+        context.request_cancel()
+        if self.server is not None and device_id not in self.local.devices:
+            response = self.server.cancel_device_action(device_id, context.action_id)
+            return bool((response or {}).get("accepted"))
+        client = self.client
+        if client is not None and device_id not in self.local.devices:
+            with self._actions_lock:
+                caller_device_id = self._action_callers.get(context.action_id, "")
+            response = client.request(
+                ActionType.ACTION_CANCEL,
+                {
+                    "caller_device_id": caller_device_id,
+                    "device_id": device_id,
+                    "action_id": context.action_id,
+                },
+            )
+            return bool((response or {}).get("accepted"))
+        return True
+
+    async def cancel_action_async(self, action_id: str) -> bool:
+        """Cancel an active action using the same non-blocking RPC path."""
+
+        with self._actions_lock:
+            active = self._actions.get(str(action_id))
+        if active is None:
+            return False
+        device_id, context = active
+        context.request_cancel()
+        if self.server is not None and device_id not in self.local.devices:
+            response = await self.server.cancel_device_action_async(
+                device_id,
+                context.action_id,
+            )
+            return bool((response or {}).get("accepted"))
+        client = self.client
+        if client is not None and device_id not in self.local.devices:
+            with self._actions_lock:
+                caller_device_id = self._action_callers.get(
+                    context.action_id,
+                    "",
+                )
+            response = await client.request_async(
+                ActionType.ACTION_CANCEL,
+                {
+                    "caller_device_id": caller_device_id,
+                    "device_id": device_id,
+                    "action_id": context.action_id,
+                },
+            )
+            return bool((response or {}).get("accepted"))
+        return True
+
+    def devices(self, online_only: bool = True) -> Dict[str, Dict[str, Any]]:
+        result = {
+            item["id"]: {
+                "device": item,
+                "state": to_wire_value(
+                    self.local.devices[item["id"]].snapshot_status()
+                ),
+                "location": "local",
+                "online": True,
+            }
+            for item in self.local.descriptors()
+        }
+        if self.server is not None:
+            for device_id, peer in self.server.devices(online_only).items():
+                remote = dict(peer)
+                remote["location"] = "remote"
+                result.setdefault(device_id, remote)
+        return result
+
+    def stop(self) -> None:
+        self.local.topic_bus.remove_outbound_listener(self._on_local_topic)
+        self.local.topic_bus.remove_subscription_listener(
+            self._on_local_subscription_change
+        )
+        for node in self.local.devices.values():
+            node.remove_status_listener(self._on_local_status)
+        client, self.client = self.client, None
+        if client is not None:
+            client.close()
+            set_hostlink_client(None)
+        server, self.server = self.server, None
+        if server is not None:
+            server.stop()
+            set_hostlink_server(None)
+        self.local.stop()
+        self._io_executor.shutdown(wait=False, cancel_futures=True)
+        self._topic_executor.shutdown(wait=False, cancel_futures=True)
+        self._started = False
+
+
+__all__ = ["HostLinkBackendRuntime", "to_wire_value"]

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from unilabos.registry.utils import resolve_registry_displayname
+from unilabos.resources.site_definition import normalize_available_sites
 
 
 # ---------------------------------------------------------------------------
@@ -36,7 +37,7 @@ from unilabos.registry.utils import resolve_registry_displayname
 
 MAX_SCAN_DEPTH = 10      # 最大目录递归深度
 MAX_SCAN_FILES = 1000    # 最大扫描文件数量
-_CACHE_VERSION = 6       # 缓存格式版本号，格式变更时递增
+_CACHE_VERSION = 10      # 缓存格式版本号，格式变更时递增（合并 site-model + error-decision + backend 元数据后递增，双 9 冲突升 10）
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 # 合法的装饰器来源模块
@@ -366,6 +367,7 @@ def _parse_file(
 
     # Build import map from the file (includes same-file class defs)
     import_map = _collect_imports(tree, module_path)
+    literal_constants = _collect_literal_constants(tree)
 
     devices: List[dict] = []
     resources: List[dict] = []
@@ -376,6 +378,14 @@ def _parse_file(
             device_decorator = _find_decorator(node, "device")
             if device_decorator is not None and _is_registry_decorator("device", import_map):
                 device_args = _extract_decorator_args(device_decorator, import_map)
+                # Site 数组通常较长，允许装饰器引用本文件中的静态字面量常量。
+                # AST 扫描仍不执行用户代码，也不解析导入模块里的动态对象。
+                for key in ("available_sites", "id_meta"):
+                    value = device_args.get(key)
+                    if isinstance(value, str):
+                        constant_name = value.rsplit(":", 1)[-1]
+                        if constant_name in literal_constants:
+                            device_args[key] = literal_constants[constant_name]
                 class_body = _extract_class_body(node, import_map)
 
                 # Support ids + id_meta (multi-device) or id (single device)
@@ -398,10 +408,16 @@ def _parse_file(
                     "displayname": displayname,
                     "icon": device_args.get("icon", ""),
                     "version": device_args.get("version", "1.0.0"),
-                    "device_type": _detect_class_type(node, import_map),
+                    "device_type": device_args.get("device_type")
+                    or _detect_class_type(node, import_map),
+                    "supported_backends": device_args.get("supported_backends"),
                     "handles": device_args.get("handles", []),
+                    "available_sites": normalize_available_sites(
+                        device_args.get("available_sites")
+                    ),
                     "model": device_args.get("model"),
                     "hardware_interface": device_args.get("hardware_interface"),
+                    "metadata": device_args.get("metadata") or {},
                     "actions": class_body.get("actions", {}),
                     "status_properties": class_body.get("status_properties", {}),
                     "init_params": class_body.get("init_params", []),
@@ -413,9 +429,24 @@ def _parse_file(
                     meta = dict(base_meta)
                     meta["device_id"] = did
                     overrides = id_meta.get(did, {})
-                    for key in ("handles", "description", "displayname", "icon", "model", "hardware_interface"):
+                    for key in (
+                        "handles",
+                        "available_sites",
+                        "description",
+                        "displayname",
+                        "icon",
+                        "model",
+                        "hardware_interface",
+                        "metadata",
+                        "supported_backends",
+                    ):
                         if key in overrides:
-                            meta[key] = overrides[key]
+                            if key == "metadata" and isinstance(overrides[key], dict):
+                                meta[key] = {**(base_meta.get("metadata") or {}), **overrides[key]}
+                            elif key == "available_sites":
+                                meta[key] = normalize_available_sites(overrides[key])
+                            else:
+                                meta[key] = overrides[key]
                     meta["displayname"] = resolve_registry_displayname(meta.get("displayname"), did)
                     devices.append(meta)
 
@@ -441,6 +472,29 @@ def _parse_file(
                 resources.append(res_meta)
 
     return devices, resources
+
+
+def _collect_literal_constants(tree: ast.Module) -> Dict[str, Any]:
+    """收集模块根级的安全字面量常量，不执行任何用户代码。"""
+
+    result: Dict[str, Any] = {}
+    for statement in tree.body:
+        target: Optional[ast.Name] = None
+        value: Optional[ast.expr] = None
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            if isinstance(statement.targets[0], ast.Name):
+                target = statement.targets[0]
+                value = statement.value
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            target = statement.target
+            value = statement.value
+        if target is None or value is None:
+            continue
+        try:
+            result[target.id] = ast.literal_eval(value)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            continue
+    return result
 
 
 def _find_init_in_class(cls_node: ast.ClassDef) -> Optional[ast.FunctionDef]:
@@ -491,6 +545,7 @@ def _extract_resource_meta(
         "class_type": res_args.get("class_type", "pylabrobot"),
         "handles": res_args.get("handles", []),
         "model": res_args.get("model"),
+        "metadata": res_args.get("metadata") or {},
         "init_params": init_params,
     }
 
@@ -853,6 +908,57 @@ def _extract_class_body(
         if _has_decorator(item, "subscribe") and _is_subscribe_decorator("subscribe", import_map):
             continue
 
+        # --- Check for @action first: explicit action always wins over get_/topic inference ---
+        action_dec = _find_method_decorator(item, "action")
+        if action_dec is not None and _is_registry_decorator("action", import_map):
+            action_args = _extract_decorator_args(action_dec, import_map)
+            # 补全 @action 装饰器的默认值（与 decorators.py 中 action() 签名一致）
+            action_args.setdefault("action_type", None)
+            action_args.setdefault("action_name", None)
+            action_args.setdefault("displayname", "")
+            action_args.setdefault("goal", {})
+            action_args.setdefault("feedback", {})
+            action_args.setdefault("result", {})
+            action_args.setdefault("handles", {})
+            action_args.setdefault("goal_default", {})
+            action_args.setdefault("placeholder_keys", {})
+            action_args.setdefault("always_free", False)
+            action_args.setdefault("is_protocol", False)
+            action_args.setdefault("feedback_interval", 1.0)
+            action_args.setdefault("description", "")
+            action_args.setdefault("auto_prefix", False)
+            action_args.setdefault("parent", False)
+            raw_lock_resource = action_args.get("lock_resource")
+            if raw_lock_resource is None:
+                raw_lock_resource = action_args.get("materials_lock")
+            if raw_lock_resource is None:
+                action_args["lock_resource"] = []
+            elif isinstance(raw_lock_resource, str):
+                action_args["lock_resource"] = [raw_lock_resource]
+            else:
+                action_args["lock_resource"] = list(raw_lock_resource)
+            action_args.pop("materials_lock", None)
+            action_args.setdefault("estimate_duration_fixed", 60.0)
+            action_args.setdefault("estimate_duration_express", "")
+            action_args.setdefault("error_policy", None)
+            if action_args["error_policy"]:
+                from unilabos.registry.action_policy import normalize_error_policy
+
+                action_args["error_policy"] = normalize_error_policy(action_args["error_policy"])
+            method_params = _extract_method_params(item, import_map)
+            return_type = _get_annotation_str(item.returns, import_map)
+            is_async = isinstance(item, ast.AsyncFunctionDef)
+            method_doc = ast.get_docstring(item)
+
+            result["actions"][method_name] = {
+                "action_args": action_args,
+                "params": method_params,
+                "return_type": return_type,
+                "is_async": is_async,
+                "docstring": method_doc,
+            }
+            continue
+
         # --- Check for @property or @topic_config → status property ---
         is_property = _has_decorator(item, "property")
         has_topic = (
@@ -867,46 +973,15 @@ def _extract_class_body(
                 topic_args = _extract_decorator_args(topic_dec, import_map)
 
             return_type = _get_annotation_str(item.returns, import_map)
-            # 非 @property 的 @topic_config 方法，用去掉 get_ 前缀的名称
-            prop_name = method_name[4:] if method_name.startswith("get_") and not is_property else method_name
+            default_name = method_name[4:] if method_name.startswith("get_") and not is_property else method_name
+            prop_name = topic_args.get("name") or default_name
 
             result["status_properties"][prop_name] = {
                 "name": prop_name,
+                "method_name": method_name,
                 "return_type": return_type,
                 "is_property": is_property,
                 "topic_config": topic_args if topic_args else None,
-            }
-            continue
-
-        # --- Check for @action ---
-        action_dec = _find_method_decorator(item, "action")
-        if action_dec is not None and _is_registry_decorator("action", import_map):
-            action_args = _extract_decorator_args(action_dec, import_map)
-            # 补全 @action 装饰器的默认值（与 decorators.py 中 action() 签名一致）
-            action_args.setdefault("action_type", None)
-            action_args.setdefault("goal", {})
-            action_args.setdefault("feedback", {})
-            action_args.setdefault("result", {})
-            action_args.setdefault("handles", {})
-            action_args.setdefault("goal_default", {})
-            action_args.setdefault("placeholder_keys", {})
-            action_args.setdefault("always_free", False)
-            action_args.setdefault("is_protocol", False)
-            action_args.setdefault("feedback_interval", 1.0)
-            action_args.setdefault("description", "")
-            action_args.setdefault("auto_prefix", False)
-            action_args.setdefault("parent", False)
-            method_params = _extract_method_params(item, import_map)
-            return_type = _get_annotation_str(item.returns, import_map)
-            is_async = isinstance(item, ast.AsyncFunctionDef)
-            method_doc = ast.get_docstring(item)
-
-            result["actions"][method_name] = {
-                "action_args": action_args,
-                "params": method_params,
-                "return_type": return_type,
-                "is_async": is_async,
-                "docstring": method_doc,
             }
             continue
 
@@ -923,6 +998,7 @@ def _extract_class_body(
                 if prop_name not in result["status_properties"]:
                     result["status_properties"][prop_name] = {
                         "name": prop_name,
+                        "method_name": method_name,
                         "return_type": return_type,
                         "is_property": False,
                         "topic_config": None,

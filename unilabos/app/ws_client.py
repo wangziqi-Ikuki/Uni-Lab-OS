@@ -27,17 +27,42 @@ from enum import Enum
 from typing_extensions import TypedDict
 
 from unilabos.app.model import JobAddReq
+from unilabos.registry.action_policy import ERROR_DECISION_TARGET_BACKEND
 from unilabos.resources.resource_tracker import ResourceDictType
 from unilabos.ros.nodes.presets.host_node import HostNode
+from unilabos.scheduler.dag_model import DagNode, DagValidationError, TaskDag
+from unilabos.scheduler.task_dag_runner import TaskDagRunner
 from unilabos.utils.type_check import serialize_result_info
 from unilabos.app.communication import BaseCommunicationClient
-from unilabos.config.config import WSConfig, HTTPConfig, BasicConfig
+from unilabos.config.config import (
+    BasicConfig,
+    HTTPConfig,
+    WSConfig,
+    resolve_host_node_name,
+)
 from unilabos.utils.log import get_comm_logger
+from unilabos.utils.tracing import (
+    capture_context,
+    extract_trace_context,
+    inject_trace_context,
+    span,
+    use_context,
+    wrap_with_current_context,
+)
 
 # 服务端通信专用 logger：独立成文件(unilabos_data/logs/ws_comm_*.log)，
 # 全量 TRACE 落本地、微秒级时间戳 + 线程名，便于排查通信/queue 时序问题。
 # 未调用 configure_comm_logger 时安全回退到根 logger。
 logger = get_comm_logger()
+
+
+def _current_host_node_name() -> str:
+    """Resolve the renameable HostNode instance id for protocol fallbacks."""
+
+    host_node = HostNode.get_instance(0)
+    if host_node is not None:
+        return host_node.device_id
+    return resolve_host_node_name()
 
 
 def format_job_log(job_id: str, task_id: str = "", device_id: str = "", action_name: str = "") -> str:
@@ -68,6 +93,8 @@ class QueueItem:
     device_action_key: str
     next_run_time: float = 0  # 下次执行时间戳
     retry_count: int = 0  # 重试次数
+    trace_context: Optional[Dict[str, str]] = None
+    error_decision_target: str = ERROR_DECISION_TARGET_BACKEND
 
 
 @dataclass
@@ -89,6 +116,7 @@ class JobInfo:
     action_args: Dict[str, Any] = field(default_factory=dict)
     sample_material: Dict[str, Any] = field(default_factory=dict)
     server_info: Optional[Dict[str, Any]] = None
+    trace_context: Any = None
 
     def update_timestamp(self):
         """更新最后更新时间"""
@@ -387,7 +415,12 @@ class MessageProcessor:
         self.device_manager = device_manager
         self.queue_processor = None  # 延迟设置
         self.websocket_client = None  # 延迟设置
+        self.edge_scheduler = None  # 延迟设置(scheduler.integration 注入)：Edge 工作流整图调度器
+        self.inventory_service = None  # 延迟设置(scheduler.integration 注入)：Edge 仓储唯一事实源
         self.session_id = str(uuid.uuid4())[:6]  # 产生一个随机的session_id
+
+        # task_dag 驱动器注册表：task_id -> TaskDagRunner（整张 DAG 下沉本地执行）
+        self._task_dag_runners: Dict[str, TaskDagRunner] = {}
 
         # WebSocket连接
         self.websocket = None
@@ -556,7 +589,7 @@ class MessageProcessor:
                 message_type = data.get("action", "")
                 message_data = data.get("data")
                 if self.session_id and self.session_id == data.get("edge_session"):
-                    await self._process_message(message_type, message_data)
+                    await self._process_message(message_type, message_data, data)
                 else:
                     if message_type.endswith("_material"):
                         logger.trace(
@@ -566,7 +599,7 @@ class MessageProcessor:
                             f"[MessageProcessor] 跳过了一条归属 {data.get('edge_session')} 的旧消息: {data.get('action')}"
                         )
                     else:
-                        await self._process_message(message_type, message_data)
+                        await self._process_message(message_type, message_data, data)
             except json.JSONDecodeError:
                 logger.error(f"[MessageProcessor] Invalid JSON received: {message}")
             except Exception as e:
@@ -601,9 +634,26 @@ class MessageProcessor:
                             break
 
                         try:
-                            message_str = json.dumps(msg, ensure_ascii=False)
-                            await self.websocket.send(message_str)
-                            logger.trace(f"[WS_SEND] {message_str}")
+                            if str(msg.get("action") or "") in ("ping", "pong"):
+                                message_str = json.dumps(msg, ensure_ascii=False)
+                                await self.websocket.send(message_str)
+                                logger.trace(f"[WS_SEND] {message_str}")
+                                continue
+                            parent = extract_trace_context(msg)
+                            with span(
+                                "ws.send",
+                                kind="producer",
+                                parent_context=parent,
+                                attributes={
+                                    "messaging.system": "websocket",
+                                    "messaging.operation": "send",
+                                    "messaging.message.type": str(msg.get("action") or ""),
+                                },
+                            ):
+                                inject_trace_context(msg)
+                                message_str = json.dumps(msg, ensure_ascii=False)
+                                await self.websocket.send(message_str)
+                                logger.trace(f"[WS_SEND] {message_str}")
                         except Exception as e:
                             logger.error(f"[MessageProcessor] Failed to send message: {str(e)}")
                             logger.error(f"[WS_SEND_FAILED] {msg}")
@@ -628,7 +678,29 @@ class MessageProcessor:
         finally:
             logger.debug("[MessageProcessor] Send handler stopped")
 
-    async def _process_message(self, message_type: str, message_data: Dict[str, Any]):
+    async def _process_message(
+        self,
+        message_type: str,
+        message_data: Dict[str, Any],
+        envelope: Optional[Dict[str, Any]] = None,
+    ):
+        if message_type in ("ping", "pong"):
+            await self._process_message_inner(message_type, message_data)
+            return
+        parent = extract_trace_context(envelope or message_data)
+        with span(
+            "ws.receive",
+            kind="consumer",
+            parent_context=parent,
+            attributes={
+                "messaging.system": "websocket",
+                "messaging.operation": "receive",
+                "messaging.message.type": message_type,
+            },
+        ):
+            await self._process_message_inner(message_type, message_data)
+
+    async def _process_message_inner(self, message_type: str, message_data: Dict[str, Any]):
         """处理收到的消息"""
         logger.trace(f"[MessageProcessor] Processing message: {message_type}")
 
@@ -641,6 +713,14 @@ class MessageProcessor:
                 await self._handle_query_action_lock(message_data)
             elif message_type == "job_start":
                 await self._handle_job_start(message_data)
+            elif message_type == "task_dag":
+                await self._handle_task_dag(message_data)
+            elif message_type == "workflow_start":
+                await self._handle_workflow_start(message_data)
+            elif message_type == "workflow_cancel":
+                await self._handle_workflow_cancel(message_data)
+            elif message_type == "inventory_command":
+                await self._handle_inventory_command(message_data)
             elif message_type == "cancel_action" or message_type == "cancel_task":
                 await self._handle_cancel_action(message_data)
             elif message_type == "add_material":
@@ -661,6 +741,8 @@ class MessageProcessor:
                 await self._handle_device_manage(message_data, "remove")
             elif message_type == "request_restart":
                 await self._handle_request_restart(message_data)
+            elif message_type == "job_error_decision":
+                await self._handle_job_error_decision(message_data)
             else:
                 logger.debug(f"[MessageProcessor] Unknown message type: {message_type}")
 
@@ -753,6 +835,205 @@ class MessageProcessor:
         self.websocket_client.report_all_action_locks()
         logger.trace("[MessageProcessor] query_action_lock: re-reported all action locks")
 
+    async def _handle_workflow_start(self, data: Dict[str, Any]):
+        """处理workflow_start消息：云端下发整图，交给 Edge 调度器拆解/执行。
+
+        payload 形状（EdgeScheduler spec_from_dict）:
+            workflow_id / task_id（云端 workflow_task.uuid）/ priority / lab_id
+            nodes:   [{id, device_id, action_name, action_type, param, node_type, ...}]
+                     node_type 取值对齐云端枚举
+                     Group/ILab/py_script/tool_call/manual_confirm/Transfer
+            edges:   [{source_node_id, target_node_id,
+                       source_handle_uuid, target_handle_uuid,  # 规范引用（workflow_edge 定稿）
+                       source_handle_key, target_handle_key}]   # 无 uuid 时的兼容寻址
+            handles: [{handle_key, data_source, data_key, node_id, io_type, uuid?}]
+        整图即云端 workflow_task.workflow_snapshot 的展开（任务创建时固化，不随
+        工作流编辑变化）。Backend canonical 成功终态是 `succeeded`；Edge 旧调度器
+        内部仍使用 `success`，上行 Adapter 必须先规范化，不能原样写入 Backend 表。
+
+        参数：
+            data: Backend 下发的工作流快照与 Task identity。
+
+        返回：
+            None；执行结果通过调度器状态监听器异步回报。
+        """
+        workflow_id = str(data.get("workflow_id", "") or "")
+        if self.edge_scheduler is None:
+            logger.error(
+                f"[MessageProcessor] workflow_start {workflow_id} ignored: edge scheduler not attached"
+            )
+            self._send_workflow_status(data, "failed", "edge scheduler not attached")
+            return
+
+        try:
+            from unilabos.app.scheduler.models import spec_from_dict
+
+            spec = spec_from_dict(data)
+            result = self.edge_scheduler.submit_workflow(spec)
+            logger.info(
+                f"[MessageProcessor] workflow_start {workflow_id}: "
+                f"{len(result.get('dispatched', []))} job(s) dispatched"
+            )
+        except ValueError as e:
+            # 重复提交：幂等处理，只打日志不回失败（与 job_start 幂等语义一致）
+            logger.warning(f"[MessageProcessor] workflow_start duplicate ignored: {e}")
+        except Exception as e:
+            logger.error(f"[MessageProcessor] workflow_start {workflow_id} failed: {e}")
+            logger.error(traceback.format_exc())
+            self._send_workflow_status(data, "failed", str(e))
+
+    async def _handle_workflow_cancel(self, data: Dict[str, Any]):
+        """处理workflow_cancel消息：取消 Edge 调度的工作流及其在执行的设备 job。"""
+        workflow_id = str(data.get("workflow_id", "") or "")
+        if self.edge_scheduler is None:
+            logger.error(
+                f"[MessageProcessor] workflow_cancel {workflow_id} ignored: edge scheduler not attached"
+            )
+            return
+
+        # 先取下正在执行的 job 列表，再取消调度器状态
+        snapshot = self.edge_scheduler.snapshot()
+        inflight_job_ids = [
+            job_id
+            for job_id, j in snapshot.get("inflight_jobs", {}).items()
+            if j.get("workflow_id") == workflow_id
+        ]
+        cancelled = self.edge_scheduler.cancel_workflow(workflow_id)
+        if not cancelled:
+            logger.warning(f"[MessageProcessor] workflow_cancel: workflow {workflow_id} not found")
+            return
+
+        # 取消设备侧正在执行/排队的 job（复用 cancel_action 的 HostNode 取消路径）
+        for job_id in inflight_job_ids:
+            try:
+                if self.websocket_client:
+                    self.websocket_client.cancel_goal(job_id)
+            except Exception as e:
+                logger.warning(f"[MessageProcessor] cancel inflight job {job_id[:8]} failed: {e}")
+        logger.info(
+            f"[MessageProcessor] workflow_cancel {workflow_id}: "
+            f"{len(inflight_job_ids)} inflight job(s) cancelled"
+        )
+
+    async def _handle_inventory_command(self, data: Dict[str, Any]):
+        """处理inventory_command消息：云端仓储写命令下发 Edge 幂等执行。
+
+        envelope: command_id / expected_version / warehouse_zone_id / type / actor / payload
+        （type ∈ inventory.template.upsert|template.delete|inbound|reserve|release|consume|quarantine,
+          material.deploy|move|detach|set_parent|content.set|content.clear|consume|discard|adjust；
+          set_parent 设父 Material（Backend `material.parent_uuid`，单一父），
+          slot_id 是可选 `site.name`，不是 Site UUID）
+        Edge 回 inventory_command_result（accepted/rejected/completed）；
+        最终状态由领域事件（sync_outbox → 云端 projection）刷新，云端不直接改库存行。
+
+        参数：
+            data: Backend 下发的库存命令 envelope。
+
+        返回：
+            None；命令结果通过 WebSocket 与 HTTP 回调上报。
+        """
+        command_id = str(data.get("command_id", "") or "")
+        if self.inventory_service is None:
+            logger.error(
+                f"[MessageProcessor] inventory_command {command_id} ignored: inventory not attached"
+            )
+            self._send_inventory_command_result(
+                {"command_id": command_id, "status": "rejected",
+                 "error": "inventory service not attached"}
+            )
+            return
+        try:
+            from unilabos.app.scheduler.inventory.commands import (
+                backend_command_actor,
+                execute_command,
+            )
+
+            response = execute_command(
+                self.inventory_service,
+                data,
+                trusted_actor=backend_command_actor(data.get("actor")),
+            )
+        except Exception as e:
+            logger.error(f"[MessageProcessor] inventory_command {command_id} failed: {e}")
+            logger.error(traceback.format_exc())
+            response = {"command_id": command_id, "status": "rejected", "error": str(e)}
+        self._send_inventory_command_result(response)
+
+    def _send_inventory_command_result(self, response: Dict[str, Any]) -> None:
+        """回报命令结果：WS 消息 + HTTP 回调双路（云端权威状态机走 HTTP 接口）。"""
+        from unilabos.app.scheduler.inventory.schemas import (
+            CloudInventoryCommandResult,
+        )
+
+        wire_result = CloudInventoryCommandResult.model_validate(
+            {**response, "timestamp": int(time.time() * 1000)}
+        ).model_dump(mode="json", exclude_none=True)
+        message = {
+            "action": "inventory_command_result",
+            "data": wire_result,
+        }
+        self.send_message(message)
+
+        def _http_callback():
+            try:
+                from unilabos.app.scheduler.integration import (
+                    report_http_inventory_command_result,
+                )
+
+                report_http_inventory_command_result(response)
+            except Exception as e:  # 回调失败不影响本地执行结果（云端可轮询补偿）
+                logger.warning(f"[MessageProcessor] inventory_command_result http callback failed: {e}")
+
+        threading.Thread(
+            target=wrap_with_current_context(_http_callback),
+            daemon=True,
+            name="inv-cmd-result",
+        ).start()
+
+    def _send_workflow_status(self, data: Dict[str, Any], status: str, error: str = "") -> None:
+        """向云端回报工作流状态（workflow_status 消息）。"""
+        from unilabos.app.scheduler.models import to_backend_workflow_status
+
+        message = {
+            "action": "workflow_status",
+            "data": {
+                "workflow_id": data.get("workflow_id", ""),
+                "task_id": data.get("task_id", "") or data.get("workflow_id", ""),
+                "status": to_backend_workflow_status(status),
+                "error": error,
+                "timestamp": time.time(),
+            },
+        }
+        self.send_message(message)
+
+    async def _handle_job_error_decision(self, data: Dict[str, Any]):
+        """Route one approved error option/result to the exact pending job."""
+
+        decision_id = str(data.get("decision_id") or "")
+        job_id = str(data.get("job_id") or "")
+        device_id = str(data.get("device_id") or "")
+        if not decision_id and not job_id:
+            logger.warning("[MessageProcessor] job_error_decision missing decision_id and job_id")
+            return
+        if not device_id:
+            logger.warning("[MessageProcessor] job_error_decision missing device_id")
+            return
+
+        host_node = HostNode.get_instance(0)
+        if host_node is None:
+            logger.warning(f"[MessageProcessor] HostNode unavailable, drop error decision job={job_id[:8]}")
+            return
+        if not host_node.handle_action_error_decision(
+            decision_id,
+            job_id,
+            dict(data),
+            decision_target=ERROR_DECISION_TARGET_BACKEND,
+        ):
+            logger.warning(
+                f"[MessageProcessor] No pending error decision matched "
+                f"decision={decision_id} job={job_id[:8]} device={device_id}"
+            )
+
     async def _handle_job_start(self, data: Dict[str, Any]):
         """处理job_start消息：服务端直接下发，本地直跑或排队(不再要求先 query_action_state)。"""
         try:
@@ -800,9 +1081,20 @@ class MessageProcessor:
                 action_args=req.action_args,
                 sample_material=req.sample_material,
                 server_info=req.server_info,
+                trace_context=None,
             )
 
-            should_start_now, lock_became_busy = self.device_manager.enqueue_job(job_info)
+            with span(
+                "action.queue",
+                attributes={
+                    "workflow.job.uuid": req.job_id,
+                    "workflow.task.uuid": req.task_id,
+                    "device.name": req.device_id,
+                    "action.name": req.action,
+                },
+            ):
+                job_info.trace_context = capture_context()
+                should_start_now, lock_became_busy = self.device_manager.enqueue_job(job_info)
 
             # free->busy 翻转：主动上报该 device+action 的锁被占用
             if lock_became_busy and self.websocket_client:
@@ -815,6 +1107,8 @@ class MessageProcessor:
             logger.info(f"[MessageProcessor] Starting job {job_log}")
 
             # 创建HostNode任务
+            trace_context: Dict[str, Any] = {}
+            inject_trace_context(trace_context, job_info.trace_context)
             queue_item = QueueItem(
                 task_type="job_call_back_status",
                 device_id=req.device_id,
@@ -823,12 +1117,19 @@ class MessageProcessor:
                 job_id=req.job_id,
                 notebook_id=notebook_id,
                 device_action_key=device_action_key,
+                trace_context=trace_context,
             )
 
             # 提交给HostNode执行
             host_node = HostNode.get_instance(0)
             if not host_node:
                 logger.error(f"[MessageProcessor] HostNode instance not available for job_id: {req.job_id}")
+                # 死路径必须回终态：否则 backend/DAG 侧的 job 将永不收到 job_status 而悬挂
+                if self.websocket_client:
+                    self.websocket_client.publish_job_status(
+                        {}, queue_item, "failed",
+                        serialize_result_info("HostNode 实例不可用，无法下发动作", False, {}),
+                    )
                 return
 
             host_node.send_goal(
@@ -843,9 +1144,35 @@ class MessageProcessor:
             logger.error(f"[MessageProcessor] Error handling job start: {str(e)}")
             traceback.print_exc()
 
+            # 死路径兜底：即便 queue_item 尚未构造（如 JobAddReq 解析或 enqueue_job 抛错），
+            # 也必须回终态 job_status，否则 backend/DAG 侧对应 job 永不收到终态而悬挂。
+            if "queue_item" not in locals():
+                if "req" in locals():
+                    queue_item = QueueItem(
+                        task_type="job_call_back_status",
+                        device_id=req.device_id,
+                        action_name=req.action,
+                        task_id=req.task_id,
+                        job_id=req.job_id,
+                        notebook_id=req.notebook_id or "",
+                        device_action_key=f"/devices/{req.device_id}/{req.action}",
+                    )
+                elif data.get("job_id"):
+                    queue_item = QueueItem(
+                        task_type="job_call_back_status",
+                        device_id=data.get("device_id", ""),
+                        action_name=data.get("action", ""),
+                        task_id=data.get("task_id", ""),
+                        job_id=data["job_id"],
+                        notebook_id=data.get("notebook_id", "") or "",
+                        device_action_key=f"/devices/{data.get('device_id', '')}/{data.get('action', '')}",
+                    )
+
             # job_start出错时，需要通过正确的publish_job_status方法来处理
-            if "req" in locals() and "queue_item" in locals():
-                job_log = format_job_log(req.job_id, req.task_id, req.device_id, req.action)
+            if "queue_item" in locals():
+                job_log = format_job_log(
+                    queue_item.job_id, queue_item.task_id, queue_item.device_id, queue_item.action_name
+                )
                 logger.info(f"[MessageProcessor] Publishing failed status for job {job_log}")
 
                 if self.websocket_client:
@@ -858,11 +1185,11 @@ class MessageProcessor:
                     message = {
                         "action": "job_status",
                         "data": {
-                            "job_id": req.job_id,
-                            "task_id": req.task_id,
-                            "device_id": req.device_id,
+                            "job_id": queue_item.job_id,
+                            "task_id": queue_item.task_id,
+                            "device_id": queue_item.device_id,
                             "notebook_id": queue_item.notebook_id,
-                            "action_name": req.action,
+                            "action_name": queue_item.action_name,
                             "status": "failed",
                             "feedback_data": {},
                             "return_info": serialize_result_info(traceback.format_exc(), False, {}),
@@ -873,7 +1200,7 @@ class MessageProcessor:
 
                     # 手动调用job结束逻辑：出队下一个任务由客户端自行启动
                     # (该 fallback 分支无 websocket_client，无法上报锁，故忽略 lock_became_free)
-                    next_job, _lock_became_free = self.device_manager.end_job(req.job_id)
+                    next_job, _lock_became_free = self.device_manager.end_job(queue_item.job_id)
                     if next_job and self.queue_processor:
                         self.queue_processor.enqueue_pending_start(next_job)
                         next_job_log = format_job_log(
@@ -881,7 +1208,7 @@ class MessageProcessor:
                         )
                         logger.info(f"[MessageProcessor] Queued next job {next_job_log} for start after error")
             else:
-                logger.warning("[MessageProcessor] Failed to publish job error status - missing req or queue_item")
+                logger.warning("[MessageProcessor] Failed to publish job error status - missing job_id in payload")
 
     async def _handle_cancel_action(self, data: Dict[str, Any]):
         """处理cancel_action/cancel_task消息"""
@@ -935,45 +1262,150 @@ class MessageProcessor:
                 logger.warning(f"[MessageProcessor] Failed to cancel job {job_log} from queue")
 
         elif task_id:
-            # 先通知HostNode取消所有ROS2 actions
-            # 需要先获取所有相关job_ids
-            jobs_to_cancel = []
-            with self.device_manager.lock:
-                jobs_to_cancel = [
-                    job_info for job_info in self.device_manager.all_jobs.values() if job_info.task_id == task_id
-                ]
+            # task_dag：若该 task 由本地 DAG 驱动器执行，先停止走图后继调度；
+            # 设备侧仍在运行/排队的残余由 runner 的 on_cancel_remaining 统一清理，
+            # 避免与下方逐 job 取消重复。
+            runner = self._task_dag_runners.get(task_id)
+            if runner is not None:
+                logger.info(f"[MessageProcessor] Cancel task_dag {task_id}: 停止走图并清理设备残余")
+                runner.cancel()
+                return
 
-            host_node = HostNode.get_instance(0)
-            if host_node and jobs_to_cancel:
-                ros_cancelled_count = 0
-                for job_info in jobs_to_cancel:
-                    if host_node.cancel_goal(job_info.job_id):
-                        ros_cancelled_count += 1
-                logger.info(
-                    f"[MessageProcessor] Sent ROS2 cancel for " f"{ros_cancelled_count}/{len(jobs_to_cancel)} jobs"
-                )
-
-            # 按task_id取消所有相关job（清理状态机）
-            cancelled_job_ids, next_jobs_to_start, freed_locks = self.device_manager.cancel_jobs_by_task_id(task_id)
-            if cancelled_job_ids:
-                logger.info(f"[MessageProcessor] Cancelled {len(cancelled_job_ids)} jobs for task_id: {task_id}")
-
-                # 出队被提升的任务由客户端自行启动
-                for next_job in next_jobs_to_start:
-                    if self.queue_processor:
-                        self.queue_processor.enqueue_pending_start(next_job)
-                # busy->free 翻转，主动上报锁释放
-                if self.websocket_client:
-                    for dev_id, act_name in freed_locks:
-                        self.websocket_client.publish_action_lock(dev_id, act_name, free=True)
-
-                # 通知QueueProcessor有队列更新
-                if self.queue_processor:
-                    self.queue_processor.notify_queue_update()
-            else:
-                logger.warning(f"[MessageProcessor] Failed to cancel any jobs for task_id: {task_id}")
+            self._cancel_all_jobs_for_task(task_id)
         else:
             logger.warning("[MessageProcessor] Cancel request missing both task_id and job_id")
+
+    def _cancel_all_jobs_for_task(self, task_id: str) -> None:
+        """按 task_id 取消该任务的所有 job：先取消 ROS2 action，再清理状态机并放行后继。
+
+        既服务于外部 cancel_task（非 DAG 任务），也作为 task_dag 走图终止（失败/取消）
+        后的 on_cancel_remaining 设备清理回调，复用 DeviceActionManager.cancel_jobs_by_task_id。
+        """
+        # 先通知HostNode取消所有ROS2 actions
+        # 需要先获取所有相关job_ids
+        jobs_to_cancel = []
+        with self.device_manager.lock:
+            jobs_to_cancel = [
+                job_info for job_info in self.device_manager.all_jobs.values() if job_info.task_id == task_id
+            ]
+
+        host_node = HostNode.get_instance(0)
+        if host_node and jobs_to_cancel:
+            ros_cancelled_count = 0
+            for job_info in jobs_to_cancel:
+                if host_node.cancel_goal(job_info.job_id):
+                    ros_cancelled_count += 1
+            logger.info(
+                f"[MessageProcessor] Sent ROS2 cancel for " f"{ros_cancelled_count}/{len(jobs_to_cancel)} jobs"
+            )
+
+        # 按task_id取消所有相关job（清理状态机）
+        cancelled_job_ids, next_jobs_to_start, freed_locks = self.device_manager.cancel_jobs_by_task_id(task_id)
+        if cancelled_job_ids:
+            logger.info(f"[MessageProcessor] Cancelled {len(cancelled_job_ids)} jobs for task_id: {task_id}")
+
+            # 出队被提升的任务由客户端自行启动
+            for next_job in next_jobs_to_start:
+                if self.queue_processor:
+                    self.queue_processor.enqueue_pending_start(next_job)
+            # busy->free 翻转，主动上报锁释放
+            if self.websocket_client:
+                for dev_id, act_name in freed_locks:
+                    self.websocket_client.publish_action_lock(dev_id, act_name, free=True)
+
+            # 通知QueueProcessor有队列更新
+            if self.queue_processor:
+                self.queue_processor.notify_queue_update()
+        else:
+            logger.warning(f"[MessageProcessor] Failed to cancel any jobs for task_id: {task_id}")
+
+    async def _handle_task_dag(self, data: Dict[str, Any]):
+        """处理 task_dag 消息：把整张 DAG 下沉本地执行（不 flatten，保 DAG 宽度/并发）。
+
+        解析 task_dag 载荷 -> 建 TaskDagRunner（桥接 DagExecutor 与回调式执行栈）->
+        注册后**不阻塞消息循环**地起跑（ensure_future），使其间的 cancel_task 仍可被处理。
+        每个 DAG 节点经 on_start_node 展开为等价 job_start（复用 DeviceActionManager 锁/
+        幂等 + send_goal），终态经 publish_job_status 跨线程回流 runner.notify_terminal。
+        """
+        try:
+            dag = TaskDag.from_message(data or {})
+        except DagValidationError as e:
+            logger.error(f"[MessageProcessor] 非法 task_dag，拒绝执行: {e}")
+            return
+
+        task_id = dag.task_id
+        # 任务级幂等：同 task_id 的 DAG 正在执行则忽略重复下发（断线重连/重复投递）
+        if task_id in self._task_dag_runners:
+            logger.info(f"[MessageProcessor] task_dag {task_id} 已在执行，忽略重复下发")
+            return
+
+        runner = TaskDagRunner(
+            dag,
+            lambda node: self._start_dag_node(node, dag),
+            on_cancel_remaining=lambda: self._cancel_all_jobs_for_task(task_id),
+            loop=self._loop,
+        )
+        self._task_dag_runners[task_id] = runner
+        logger.info(
+            f"[MessageProcessor] 起跑 task_dag {task_id}: {len(dag.nodes)} 节点 / {len(dag.edges)} 边"
+        )
+        asyncio.ensure_future(self._run_task_dag(task_id, runner))
+
+    async def _run_task_dag(self, task_id: str, runner: TaskDagRunner):
+        """驱动单张 DAG 走完并善后：无论成功/失败/取消，最终从注册表摘除。"""
+        try:
+            result = await runner.run()
+            summary = ", ".join(f"{nid}={st.value}" for nid, st in result.items())
+            logger.info(f"[MessageProcessor] task_dag {task_id} 走图结束: {summary}")
+        except Exception:
+            logger.exception(f"[MessageProcessor] task_dag {task_id} 走图异常")
+        finally:
+            self._task_dag_runners.pop(task_id, None)
+
+    def _start_dag_node(self, node: DagNode, dag: TaskDag) -> None:
+        """DagExecutor 起跑单节点：展开为等价 job_start 并复用 _handle_job_start 全路径。
+
+        node_id 即 job_id，幂等键 (task_id, node_id)。不 await —— 入队/send_goal 是副作用，
+        节点终态由 publish_job_status 经 notify_task_dag_terminal 回流，而非此处返回。
+        """
+        payload = {
+            "device_id": node.device_id,
+            "action": node.action,
+            "action_type": node.action_type,
+            "sample_material": node.sample_material,
+            "action_args": node.action_args,
+            "task_id": dag.task_id,
+            "job_id": node.node_id,
+            "node_id": node.node_id,
+            "notebook_id": dag.notebook_id,
+            "server_info": dag.server_info,
+        }
+        asyncio.ensure_future(self._start_dag_node_guarded(dag.task_id, node.node_id, payload))
+
+    async def _start_dag_node_guarded(self, task_id: str, job_id: str, payload: Dict[str, Any]) -> None:
+        """包裹 _handle_job_start：兜底保证任何逃逸异常都回终态，杜绝节点 future 永久悬挂。
+
+        正常返回**不**解析该节点（入队/send_goal 是副作用，终态由 publish_job_status 回流；
+        同设备排队节点在此保持 pending 直至其各自终态——I3）；仅当 _handle_job_start 抛出
+        其内部 try 未兜住的异常时，才把该节点判为 failed，避免 DagExecutor.run 无限阻塞。
+        """
+        try:
+            await self._handle_job_start(payload)
+        except Exception:  # noqa: BLE001 —— 起跑逃逸异常兜底为节点失败，绝不悬挂走图
+            logger.exception(
+                f"[MessageProcessor] task_dag 节点起跑异常，判为 failed: task={task_id} job={job_id}"
+            )
+            self.notify_task_dag_terminal(task_id, job_id, "failed")
+
+    def notify_task_dag_terminal(self, task_id: str, job_id: str, status: str) -> None:
+        """由 publish_job_status 终态时**跨线程**回调：把节点终态回流对应 DAG 驱动器。
+
+        非 task_dag 的普通 job（task_id 不在注册表）为 no-op，故对既有 job_start 路径零影响。
+        """
+        runner = self._task_dag_runners.get(task_id)
+        if runner is None:
+            return
+        runner.notify_terminal(job_id, status)
 
     async def _handle_resource_tree_update(self, resource_uuid_list: List[WSResourceChatData], action: str):
         """处理资源树更新消息（add_material/update_material/remove_material）"""
@@ -987,13 +1419,13 @@ class MessageProcessor:
         for item in resource_uuid_list:
             device_id = item["device_id"]
             if not device_id:
-                device_id = "host_node"
+                device_id = _current_host_node_name()
 
             # 特殊处理update action: 检查是否设备迁移
             if action == "update":
                 device_old_id = item.get("device_old_id", "")
                 if not device_old_id:
-                    device_old_id = "host_node"
+                    device_old_id = _current_host_node_name()
 
                 # 设备迁移：device_id != device_old_id
                 if device_id != device_old_id:
@@ -1072,7 +1504,7 @@ class MessageProcessor:
             return
 
         for item in device_list:
-            target_node_id = item.get("target_node_id", "host_node")
+            target_node_id = item.get("target_node_id") or _current_host_node_name()
             if action == "add":
                 logger.info(
                     f"[DeviceManage] 在线增加设备暂不支持，跳过 add_device: {item.get('id', '')}"
@@ -1144,7 +1576,7 @@ class MessageProcessor:
 
         cleanup_thread = threading.Thread(target=do_cleanup, name="RestartCleanupThread", daemon=True)
         cleanup_thread.start()
-        logger.info(f"[MessageProcessor] Restart cleanup scheduled")
+        logger.info("[MessageProcessor] Restart cleanup scheduled")
 
     async def _send_action_state_response(
         self,
@@ -1173,6 +1605,7 @@ class MessageProcessor:
         }
 
         try:
+            inject_trace_context(message)
             self.send_queue.put_nowait(message)
         except Exception:
             logger.warning("[MessageProcessor] Send queue full, dropping message")
@@ -1180,6 +1613,8 @@ class MessageProcessor:
     def send_message(self, message: Dict[str, Any]) -> bool:
         """发送消息到队列"""
         try:
+            message = dict(message)
+            inject_trace_context(message)
             self.send_queue.put_nowait(message)
             return True
         except Exception:
@@ -1274,11 +1709,23 @@ class QueueProcessor:
                 job = self.pending_starts.get_nowait()
             except Empty:
                 break
-            self._start_job_goal(job)
+            with use_context(job.trace_context):
+                with span(
+                    "action.worker",
+                    attributes={
+                        "action.worker.event": "start",
+                        "workflow.job.uuid": job.job_id,
+                        "device.name": job.device_id,
+                        "action.name": job.action_name,
+                    },
+                ):
+                    self._start_job_goal(job)
 
     def _start_job_goal(self, job: JobInfo) -> None:
         """用 JobInfo 保存的载荷向 HostNode 下发 goal。"""
         job_log = format_job_log(job.job_id, job.task_id, job.device_id, job.action_name)
+        trace_context: Dict[str, Any] = {}
+        inject_trace_context(trace_context)
         queue_item = QueueItem(
             task_type="job_call_back_status",
             device_id=job.device_id,
@@ -1287,6 +1734,7 @@ class QueueProcessor:
             job_id=job.job_id,
             notebook_id=job.notebook_id,
             device_action_key=job.device_action_key,
+            trace_context=trace_context,
         )
 
         host_node = HostNode.get_instance(0)
@@ -1621,6 +2069,24 @@ class WebSocketClient(BaseCommunicationClient):
     def publish_job_status(
         self, feedback_data: dict, item: QueueItem, status: str, return_info: Optional[dict] = None
     ) -> None:
+        parent = extract_trace_context(item.trace_context)
+        with span(
+            "action.status.publish",
+            kind="producer",
+            parent_context=parent,
+            attributes={
+                "workflow.job.uuid": item.job_id,
+                "workflow.task.uuid": item.task_id,
+                "device.name": item.device_id,
+                "action.name": item.action_name,
+                "action.status": status,
+            },
+        ):
+            self._publish_job_status(feedback_data, item, status, return_info)
+
+    def _publish_job_status(
+        self, feedback_data: dict, item: QueueItem, status: str, return_info: Optional[dict] = None
+    ) -> None:
         """发布作业状态，拦截最终结果（给HostNode调用的接口）"""
         job_log = format_job_log(item.job_id, item.task_id, item.device_id, item.action_name)
 
@@ -1636,6 +2102,9 @@ class WebSocketClient(BaseCommunicationClient):
                     logger.warning(f"[WebSocketClient] Failed to remove job {item.job_id} from HostNode status")
 
             self.queue_processor.handle_job_completed(item.job_id, status)
+
+            # task_dag 节点终态回流：非 DAG 任务为 no-op，故对普通 job_start 零影响
+            self.message_processor.notify_task_dag_terminal(item.task_id, item.job_id, status)
 
             cached_status = self.get_cached_job_start_response_status(item.job_id, item.task_id)
             if cached_status in ["success", "failed"]:
@@ -1682,6 +2151,39 @@ class WebSocketClient(BaseCommunicationClient):
         self.message_processor.send_message(message)
 
         logger.trace(f"[WebSocketClient] Job status published: {job_log} - {status}")
+
+    def publish_job_error_decision_required(self, report: Dict[str, Any]) -> bool:
+        """Send an action exception and its class-matched options for approval."""
+
+        if self.is_disabled or not self.is_connected():
+            logger.warning(
+                f"[WebSocketClient] Cannot report action error while disconnected: "
+                f"job={str(report.get('job_id', ''))[:8]} "
+                f"exception={report.get('exception_type', '')}"
+            )
+            return False
+        message = {"action": "job_error_decision_required", "data": report}
+        queued = self.message_processor.send_message(message)
+        if queued:
+            logger.info(
+                f"[WebSocketClient] Action error awaiting decision: "
+                f"decision={report.get('decision_id')} job={str(report.get('job_id', ''))[:8]}"
+            )
+        return queued
+
+    def publish_job_error_decision_resolved(self, payload: Dict[str, Any]) -> bool:
+        """上报决策结果（含超时自动决策），后端可据此审计谁/为何做的决策。"""
+
+        if self.is_disabled or not self.is_connected():
+            return False
+        message = {"action": "job_error_decision_resolved", "data": payload}
+        queued = self.message_processor.send_message(message)
+        if queued:
+            logger.info(
+                f"[WebSocketClient] Action error decision resolved: "
+                f"decision={payload.get('decision_id')} action={payload.get('selected_action')}"
+            )
+        return queued
 
     def send_ping(self, ping_id: str, timestamp: float) -> None:
         """发送ping消息"""
@@ -1828,6 +2330,7 @@ class WebSocketClient(BaseCommunicationClient):
                 "status": "ready",
                 "timestamp": time.time(),
                 "machine_name": machine_name,
+                "host_node_id": host_node.device_id,
                 "devices": devices,
             },
         }

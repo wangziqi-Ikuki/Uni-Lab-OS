@@ -52,6 +52,8 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from unilabos.resources.site_definition import normalize_available_sites
+
 F = TypeVar("F", bound=Callable[..., Any])
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -255,9 +257,12 @@ def device(
     icon: str = "",
     version: str = "1.0.0",
     handles: Optional[List[_DeviceHandleBase]] = None,
+    available_sites: Optional[List[Dict[str, Any]]] = None,
     model: Optional[Dict[str, Any]] = None,
     device_type: str = "python",
+    supported_backends: Optional[List[str]] = None,
     hardware_interface: Optional[HardwareInterface] = None,
+    metadata: Optional[Dict[str, Any]] = None,
 ):
     """
     设备类装饰器
@@ -271,7 +276,7 @@ def device(
     Args:
         id: 单设备时的注册表唯一标识
         ids: 多设备时的 id 列表，与 id_meta 配合使用
-        id_meta: 每个 device_id 的覆盖元数据 (handles/description/icon/model)
+        id_meta: 每个 device_id 的覆盖元数据 (handles/description/icon/model/metadata)
         category: 设备分类标签列表 (必填)
         description: 设备描述
         displayname: 人类可读的设备显示名称，缺失时默认使用 id
@@ -279,9 +284,12 @@ def device(
         icon: 图标路径
         version: 版本号
         handles: 设备端口列表 (单设备或 id_meta 未覆盖时使用)
+        available_sites: 设备可用 Site 的初始化定义，不包含实例 UUID/占用关系
         model: 可选的 3D 模型配置
         device_type: 设备实现类型 ("python" / "ros2")
+        supported_backends: 可运行该驱动的 backend 名称列表
         hardware_interface: 硬件通信接口 (HardwareInterface)
+        metadata: 设备扩展元数据，如供应商、规格、容量、孔位数等
     """
     # Resolve device ids
     if ids is not None:
@@ -289,6 +297,17 @@ def device(
         if not device_ids:
             raise ValueError("@device ids 不能为空")
         id_meta = id_meta or {}
+        id_meta = {
+            device_id: {
+                **meta,
+                **(
+                    {"available_sites": normalize_available_sites(meta.get("available_sites"))}
+                    if "available_sites" in meta
+                    else {}
+                ),
+            }
+            for device_id, meta in id_meta.items()
+        }
     elif id is not None:
         device_ids = [id]
         id_meta = {}
@@ -313,9 +332,12 @@ def device(
         "icon": icon,
         "version": version,
         "handles": _device_handles_to_list(handles),
+        "available_sites": normalize_available_sites(available_sites),
         "model": model,
         "device_type": device_type,
+        "supported_backends": list(supported_backends or []),
         "hardware_interface": (hardware_interface.model_dump(exclude_none=True) if hardware_interface else None),
+        "metadata": dict(metadata or {}),
     }
 
     def decorator(cls):
@@ -357,6 +379,13 @@ def action(
     parent: bool = False,
     node_type: Optional["NodeType"] = None,
     feedback_interval: Optional[float] = None,
+    action_name: Optional[str] = None,
+    displayname: str = "",
+    error_policy: Optional[Dict[str, Any]] = None,
+    lock_resource: Optional[List[str]] = None,
+    estimate_duration_fixed: Optional[float] = 60.0,
+    estimate_duration_express: str = "",
+    materials_lock: Optional[Any] = None,
 ):
     """
     动作方法装饰器
@@ -375,6 +404,8 @@ def action(
     Args:
         action_type: ROS Action 消息类型 (如 EmptyIn, SendCmd, HeatChill).
                      不传/默认 = UniLabJsonCommand (非 auto).
+        action_name: 对外暴露的动作名。None 表示使用被装饰的方法名。
+        displayname: 人类可读的动作显示名。为空时回退为实际 action_name。
         goal: Goal 字段映射 (ROS字段名 -> 设备参数名).
               protocol 模式下可留空，系统自动生成 identity 映射.
         feedback: Feedback 字段映射
@@ -389,6 +420,12 @@ def action(
         parent: 若为 True，当方法参数为空 (*args, **kwargs) 时，通过 MRO 从父类获取真实方法参数
         node_type: 动作的节点类型 (NodeType.ILAB / NodeType.MANUAL_CONFIRM)。
                    不填写时不写入注册表。
+        error_policy: 按异常类名匹配审批选项的策略。结构见
+                      unilabos.registry.action_policy.ErrorPolicy。
+        lock_resource: 执行期间需要唯一锁定的 ResourceSlot 参数名列表
+        estimate_duration_fixed: 预计时长兜底值（秒），默认 60 秒；None 表示不提供兜底
+        estimate_duration_express: 根据动作入参计算预计时长的中缀表达式
+        materials_lock: lock_resource 的兼容别名；新代码请使用 lock_resource
     """
 
     def decorator(func: F) -> F:
@@ -405,9 +442,29 @@ def action(
 
         # action_type 为哨兵值 => 用户没传, 视为 None (UniLabJsonCommand)
         resolved_type = None if action_type is _ACTION_TYPE_UNSET else action_type
+        raw_lock_resource = lock_resource if lock_resource is not None else materials_lock
+        if raw_lock_resource is None:
+            normalized_lock_resource: List[str] = []
+        elif isinstance(raw_lock_resource, str):
+            normalized_lock_resource = [raw_lock_resource]
+        elif isinstance(raw_lock_resource, (list, tuple, set)):
+            normalized_lock_resource = list(raw_lock_resource)
+        else:
+            raise TypeError("lock_resource 必须是参数名字符串或字符串列表")
+        if not all(isinstance(name, str) and name for name in normalized_lock_resource):
+            raise ValueError("lock_resource 中的参数名必须是非空字符串")
+        if estimate_duration_fixed is not None:
+            if not isinstance(estimate_duration_fixed, (int, float)):
+                raise TypeError("estimate_duration_fixed 必须是秒数或 None")
+            if estimate_duration_fixed < 0:
+                raise ValueError("estimate_duration_fixed 不能小于 0")
+        if not isinstance(estimate_duration_express, str):
+            raise TypeError("estimate_duration_express 必须是字符串")
 
         meta = {
             "action_type": resolved_type,
+            "action_name": action_name,
+            "displayname": displayname,
             "goal": goal or {},
             "feedback": feedback or {},
             "result": result or {},
@@ -419,12 +476,22 @@ def action(
             "description": description,
             "auto_prefix": auto_prefix,
             "parent": parent,
+            "lock_resource": normalized_lock_resource,
+            "estimate_duration_fixed": estimate_duration_fixed,
+            "estimate_duration_express": estimate_duration_express,
         }
         if feedback_interval is not None:
             meta["feedback_interval"] = feedback_interval
         if node_type is not None:
             meta["node_type"] = node_type.value if isinstance(node_type, NodeType) else str(node_type)
+        normalized_error_policy = None
+        if error_policy:
+            from unilabos.registry.action_policy import normalize_error_policy
+
+            normalized_error_policy = normalize_error_policy(error_policy)
+            meta["error_policy"] = normalized_error_policy
         wrapper._action_registry_meta = meta  # type: ignore[attr-defined]
+        wrapper._action_error_policy = normalized_error_policy  # type: ignore[attr-defined]
 
         # 设置 _is_always_free 保持与旧 @always_free 装饰器兼容
         if always_free:
@@ -460,6 +527,7 @@ def resource(
     handles: Optional[List[_DeviceHandleBase]] = None,
     model: Optional[Dict[str, Any]] = None,
     class_type: str = "pylabrobot",
+    metadata: Optional[Dict[str, Any]] = None,
 ):
     """
     资源类/函数装饰器
@@ -476,6 +544,7 @@ def resource(
         handles: 端口列表 (InputHandle / OutputHandle)
         model: 可选的 3D 模型配置
         class_type: 资源实现类型 ("python" / "pylabrobot" / "unilabos")
+        metadata: 物料扩展元数据，如供应商、规格、容量、孔位数等
     """
 
     def decorator(obj):
@@ -489,6 +558,7 @@ def resource(
             "handles": _device_handles_to_list(handles),
             "model": model,
             "class_type": class_type,
+            "metadata": dict(metadata or {}),
         }
         obj._resource_registry_meta = meta
 
@@ -521,12 +591,16 @@ def get_device_meta(cls, device_id: Optional[str] = None) -> Optional[Dict[str, 
     overrides = id_meta[device_id]
     result = dict(base)
     result["device_id"] = device_id
-    for key in ["handles", "description", "displayname", "icon", "model"]:
+    for key in ["handles", "available_sites", "description", "displayname", "icon", "model", "metadata"]:
         if key in overrides:
             val = overrides[key]
             if key == "handles" and isinstance(val, list):
                 # handles 必须是 Handle 对象列表
                 result[key] = [h.to_registry_dict() for h in val]
+            elif key == "metadata" and isinstance(val, dict):
+                result[key] = {**(base.get("metadata") or {}), **val}
+            elif key == "available_sites":
+                result[key] = normalize_available_sites(val)
             else:
                 result[key] = val
     return result
@@ -595,6 +669,7 @@ def topic_config(
     print_publish: Optional[bool] = None,
     qos: Optional[int] = None,
     name: Optional[str] = None,
+    status_policy: Optional[dict] = None,
 ) -> Callable[[F], F]:
     """
     Topic发布配置装饰器
@@ -606,11 +681,20 @@ def topic_config(
         print_publish: 是否打印发布日志。None 表示使用节点默认配置
         qos: QoS深度配置。None 表示使用默认值 10
         name: 自定义发布名称。None 表示使用方法名（去掉 get_ 前缀）
+        status_policy: 状态联锁策略声明（告警条件 → StatusIncident → 调度 hold →
+            白名单恢复动作）。结构与校验见
+            ``unilabos.registry.status_policy.normalize_status_policy``；
+            非法声明在导入期直接抛错。
 
     Note:
         与 @property 连用时，@topic_config 必须放在 @property 下面，
         这样装饰器执行顺序为：先 topic_config 添加配置，再 property 包装。
     """
+    normalized_status_policy = None
+    if status_policy is not None:
+        from unilabos.registry.status_policy import normalize_status_policy
+
+        normalized_status_policy = normalize_status_policy(status_policy)
 
     def decorator(func: F) -> F:
         @wraps(func)
@@ -621,6 +705,7 @@ def topic_config(
         wrapper._topic_print_publish = print_publish  # type: ignore[attr-defined]
         wrapper._topic_qos = qos  # type: ignore[attr-defined]
         wrapper._topic_name = name  # type: ignore[attr-defined]
+        wrapper._topic_status_policy = normalized_status_policy  # type: ignore[attr-defined]
         wrapper._has_topic_config = True  # type: ignore[attr-defined]
 
         return wrapper  # type: ignore[return-value]
@@ -629,13 +714,14 @@ def topic_config(
 
 
 def get_topic_config(func) -> dict:
-    """获取函数上的 topic 配置 (period, print_publish, qos, name)"""
+    """获取函数上的 topic 配置 (period, print_publish, qos, name, status_policy)"""
     if hasattr(func, "_has_topic_config") and getattr(func, "_has_topic_config", False):
         return {
             "period": getattr(func, "_topic_period", None),
             "print_publish": getattr(func, "_topic_print_publish", None),
             "qos": getattr(func, "_topic_qos", None),
             "name": getattr(func, "_topic_name", None),
+            "status_policy": getattr(func, "_topic_status_policy", None),
         }
     return {}
 

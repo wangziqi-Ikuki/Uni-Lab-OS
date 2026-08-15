@@ -11,6 +11,7 @@ import yaml
 
 from unilabos.app.web.controller import (
     devices,
+    resources,
     job_add,
     job_info,
     get_online_devices,
@@ -28,6 +29,7 @@ from unilabos.app.model import (
 )
 from unilabos.app.web.utils.host_utils import get_host_node_info
 from unilabos.registry.registry import lab_registry
+from unilabos.resources.resource_tracker import ResourceTreeSet
 from unilabos.utils.type_check import NoAliasDumper
 
 # 创建API路由器
@@ -54,6 +56,9 @@ def compute_host_node_diff(current: dict, previous: dict) -> dict:
     # 检查可用性变化
     if current.get("available") != previous.get("available"):
         diff["available"] = current.get("available")
+
+    if current.get("host_node_id") != previous.get("host_node_id"):
+        diff["host_node_id"] = current.get("host_node_id")
 
     # 检查设备列表变化
     current_devices = current.get("devices", {})
@@ -1223,14 +1228,28 @@ def get_file_browser_data(path: str = ""):
         return Resp(code=RespCode.ErrorInvalidReq, message=f"获取目录信息失败: {str(e)}")
 
 
+def _registry_config_to_dict(data) -> dict:
+    """把 host_node 的注册表配置序列化为 {根节点 id: 嵌套节点字典} 的老接口形状
+
+    历史上 devices_config/resources_config 是 dict_to_nested_dict 产出的
+    {root_id: 嵌套 dict}；5610c28b 起换成 ResourceTreeSet 对象，直接 dict(data)
+    会抛 TypeError: 'ResourceTreeSet' object is not iterable（接口 500）。
+    这里对 ResourceTreeSet 用既有的 get_plr_nested_dict 还原兼容形状，
+    children 仍为 {child_id: 嵌套 dict}。
+    """
+    if isinstance(data, ResourceTreeSet):
+        return {tree.root_node.res_content.id: tree.root_node.get_plr_nested_dict() for tree in data.trees}
+    return dict(data)
+
+
 @api.get("/resources", summary="Resource list", response_model=Resp)
 def get_resources():
-    """获取资源列表"""
-    isok, data = devices()
+    """获取资源列表（此前误用 devices()，导致返回设备树而非资源树）"""
+    isok, data = resources()
     if not isok:
         return Resp(code=RespCode.ErrorHostNotInit, message=str(data))
 
-    return Resp(data=dict(data))
+    return Resp(data=_registry_config_to_dict(data))
 
 
 @api.get("/devices", summary="Device list", response_model=Resp)
@@ -1240,7 +1259,7 @@ def get_devices():
     if not isok:
         return Resp(code=RespCode.ErrorHostNotInit, message=str(data))
 
-    return Resp(data=dict(data))
+    return Resp(data=_registry_config_to_dict(data))
 
 
 @api.get("/online-devices", summary="Online devices list", response_model=Resp)
@@ -1254,6 +1273,26 @@ def api_get_online_devices():
         return Resp(code=RespCode.ErrorHostNotInit, message=data.get("error", "Unknown error"))
 
     return Resp(data=data)
+
+
+@api.get("/manual-confirm/users", summary="Manual confirm assignable users", response_model=Resp)
+def api_get_manual_confirm_users():
+    """获取 unilabos_manual_confirm 控件的可选用户列表（确认人候选）。
+
+    Edge 微后端当前没有用户数据权威（无用户表 / 无云端用户同步 /
+    workflow_manual_confirmation.assignee_user_ids 存的是不透明用户 id 字符串），
+    因此本端点是**最小兜底契约**：
+
+    - ``users``：候选用户列表，元素形如 ``{"user_id": str, "display_name": str}``；
+      当前恒为空列表。
+    - ``source``：候选数据来源。``"none"`` 表示 Edge 无用户权威；未来接入云端
+      用户同步或本地成员表时扩展为其他取值，前端按 source 决定是否只读下拉。
+    - ``allow_free_input``：``true`` 表示前端应允许自由输入用户 id 字符串
+      （与 assignee_user_ids 的不透明字符串数组语义一致）。
+
+    不依赖 HostNode，Host 未初始化时同样可用。
+    """
+    return Resp(data={"users": [], "source": "none", "allow_free_input": True})
 
 
 @api.get("/devices/{device_id}/actions", summary="Device actions list", response_model=Resp)
@@ -1305,7 +1344,8 @@ def api_get_all_actions():
 @api.get("/job/{id}/status", summary="Job status", response_model=JobStatusResp)
 def job_status(id: str):
     """获取任务状态"""
-    data = job_info(id)
+    # 前端轮询必须幂等；结果由 JobResultStore 的 TTL 统一清理。
+    data = job_info(id, remove_after_read=False)
     return JobStatusResp(data=data)
 
 
