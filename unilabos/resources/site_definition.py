@@ -21,6 +21,126 @@ from pydantic import (
     model_validator,
 )
 
+from unilabos.resources.resource_pose import ResourceDictPosition
+
+
+def normalize_site_pose_payload(value: Dict[str, Any]) -> Dict[str, Any]:
+    """把旧 Site 几何字段收敛到与物料共用的 ``pose`` 模型。"""
+
+    site = copy.deepcopy(value)
+    raw_pose = site.pop("pose", None)
+    legacy_geometry_keys = {
+        "position",
+        "position3d",
+        "rotation",
+        "scale",
+        "size",
+        "position_x",
+        "position_y",
+        "position_z",
+        "position3d_x",
+        "position3d_y",
+        "position3d_z",
+        "rotation_x",
+        "rotation_y",
+        "rotation_z",
+        "scale_x",
+        "scale_y",
+        "scale_z",
+        "width",
+        "length",
+        "depth",
+        "layout",
+        "cross_section_type",
+    }
+    if isinstance(raw_pose, ResourceDictPosition) and legacy_geometry_keys.isdisjoint(site):
+        # validate_assignment 会把当前模型重新送入 before validator；没有迁移字段时
+        # 必须保留模型实例，避免未参与本次赋值的 pose 被降级成普通 dict。
+        site["pose"] = raw_pose
+        return site
+    if isinstance(raw_pose, ResourceDictPosition):
+        pose: Dict[str, Any] = raw_pose.model_dump()
+    elif raw_pose is None:
+        pose = {}
+    elif isinstance(raw_pose, dict):
+        pose = copy.deepcopy(raw_pose)
+    else:
+        raise ValueError("Site.pose 必须是对象")
+
+    def merge_object(target: str, values: Dict[str, Any], mapping: Dict[str, str]) -> None:
+        current = pose.get(target)
+        if hasattr(current, "model_dump"):
+            current = current.model_dump()
+        if current is None:
+            current = {}
+        if not isinstance(current, dict):
+            raise ValueError(f"Site.pose.{target} 必须是对象")
+        current = copy.deepcopy(current)
+        for source_key, target_key in mapping.items():
+            if source_key not in values:
+                continue
+            incoming = values[source_key]
+            if target_key in current and float(current[target_key]) != float(incoming):
+                raise ValueError(f"Site.pose.{target}.{target_key} 与旧几何字段冲突")
+            current.setdefault(target_key, incoming)
+        pose[target] = current
+
+    for source_key, target_key in (
+        ("position", "position"),
+        ("position3d", "position3d"),
+        ("rotation", "rotation"),
+        ("scale", "scale"),
+    ):
+        nested = site.pop(source_key, None)
+        if nested is None:
+            continue
+        if not isinstance(nested, dict):
+            raise ValueError(f"Site.{source_key} 必须是对象")
+        merge_object(target_key, nested, {"x": "x", "y": "y", "z": "z"})
+
+    size = site.pop("size", None)
+    if size is not None:
+        if not isinstance(size, dict):
+            raise ValueError("Site.size 必须是对象")
+        if "height" in size and "length" in size and float(size["height"]) != float(size["length"]):
+            raise ValueError("Site.size.height 与 Site.size.length 冲突")
+        merge_object(
+            "size",
+            size,
+            {"width": "width", "height": "height", "length": "height", "depth": "depth"},
+        )
+
+    flat_groups = {
+        "position": {"position_x": "x", "position_y": "y", "position_z": "z"},
+        "position3d": {"position3d_x": "x", "position3d_y": "y", "position3d_z": "z"},
+        "rotation": {"rotation_x": "x", "rotation_y": "y", "rotation_z": "z"},
+        "scale": {"scale_x": "x", "scale_y": "y", "scale_z": "z"},
+        "size": {"width": "width", "length": "height", "depth": "depth"},
+    }
+    for target, mapping in flat_groups.items():
+        values = {key: site.pop(key) for key in mapping if key in site}
+        if values:
+            merge_object(target, values, mapping)
+
+    for field_name in ("layout", "cross_section_type"):
+        if field_name not in site:
+            continue
+        incoming = site.pop(field_name)
+        if field_name in pose and pose[field_name] != incoming:
+            raise ValueError(f"Site.pose.{field_name} 与旧字段 {field_name} 冲突")
+        pose.setdefault(field_name, incoming)
+
+    # 旧协议只有一个三维 position；迁移时同时初始化 2D/3D 描述。新协议若同时
+    # 提供二者则完整保留，后续各消费者按自身用途读取。
+    if "position" in pose and "position3d" not in pose:
+        pose["position3d"] = copy.deepcopy(pose["position"])
+    elif "position3d" in pose and "position" not in pose:
+        pose["position"] = copy.deepcopy(pose["position3d"])
+
+    if pose:
+        site["pose"] = pose
+    return site
+
 
 class SiteDefinition(BaseModel):
     """不含实例身份的 Site 初始化定义。"""
@@ -37,15 +157,7 @@ class SiteDefinition(BaseModel):
     index: Union[int, str]
     label: str
     visible: bool = True
-    position_x: float = 0.0
-    position_y: float = 0.0
-    position_z: float = 0.0
-    width: float = Field(default=0.0, ge=0.0)
-    length: float = Field(default=0.0, ge=0.0)
-    depth: float = Field(default=0.0, ge=0.0)
-    rotation_x: float = 0.0
-    rotation_y: float = 0.0
-    rotation_z: float = 0.0
+    pose: ResourceDictPosition = Field(default_factory=ResourceDictPosition)
     content_type: List[str] = Field(default_factory=list)
     allowed_resource_template_uuids: List[str] = Field(default_factory=list)
     parent_link: str = ""
@@ -60,41 +172,7 @@ class SiteDefinition(BaseModel):
         if not isinstance(value, dict):
             raise ValueError("Site 初始化定义必须是对象")
 
-        site = copy.deepcopy(value)
-
-        def promote_xyz(source_key: str, target_prefix: str) -> None:
-            nested = site.pop(source_key, None)
-            if nested is None:
-                return
-            if not isinstance(nested, dict):
-                raise ValueError(f"Site.{source_key} 必须是对象")
-            for axis in ("x", "y", "z"):
-                if axis not in nested:
-                    continue
-                target = f"{target_prefix}{axis}"
-                if target in site and float(site[target]) != float(nested[axis]):
-                    raise ValueError(f"Site.{target} 与 {source_key}.{axis} 冲突")
-                site.setdefault(target, nested[axis])
-
-        promote_xyz("position", "position_")
-        promote_xyz("rotation", "rotation_")
-
-        size = site.pop("size", None)
-        if size is not None:
-            if not isinstance(size, dict):
-                raise ValueError("Site.size 必须是对象")
-            for old_key, target in (
-                ("width", "width"),
-                ("height", "length"),
-                ("length", "length"),
-                ("depth", "depth"),
-            ):
-                if old_key not in size:
-                    continue
-                if target in site and float(site[target]) != float(size[old_key]):
-                    raise ValueError(f"Site.{target} 与 size.{old_key} 冲突")
-                site.setdefault(target, size[old_key])
-        return site
+        return normalize_site_pose_payload(value)
 
     @field_validator("label")
     @classmethod
@@ -134,7 +212,7 @@ SITE_DEFINITION_FIELDS: tuple[str, ...] = tuple(SiteDefinition.model_fields)
 
 
 def normalize_available_sites(value: Optional[List[Any]]) -> List[Dict[str, Any]]:
-    """把装饰器/YAML 中的 ``available_sites`` 规范化为根级扁平字段。"""
+    """把装饰器/YAML 中的 ``available_sites`` 规范化为共用 pose 模型。"""
 
     if value is None:
         return []
@@ -285,6 +363,7 @@ def sync_available_sites(
 __all__ = [
     "SITE_DEFINITION_FIELDS",
     "SiteDefinition",
+    "normalize_site_pose_payload",
     "normalize_available_sites",
     "sync_available_sites",
 ]

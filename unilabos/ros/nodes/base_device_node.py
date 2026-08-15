@@ -1111,14 +1111,18 @@ class BaseROS2DeviceNode(Node, Generic[T]):
                     if target_site is not None and sites is not None and site_names is not None:
                         site_index = None
                         try:
-                            # sites 可能是 Resource 列表或 dict 列表 (如 PRCXI9300Deck)
+                            # sites 可能是 ItemizedCarrier 的 Resource 列表，或 PRCXI 的 ResourceSite 列表。
                             # 只有itemized_carrier在使用，准备弃用
                             site_index = sites.index(original_instance)
                         except ValueError:
-                            # dict 类型的 Sites：规范协议按占用物料 UUID 匹配，旧数据回退 name。
+                            # 规范 Site 按占用物料 UUID 匹配，旧 dict 数据回退 occupied_by name。
                             for idx, site in enumerate(sites):
-                                occupied_uuid = site.get("occupied_material_uuid")
-                                occupied_name = site.get("occupied_by")
+                                if isinstance(site, dict):
+                                    occupied_uuid = site.get("occupied_material_uuid")
+                                    occupied_name = site.get("occupied_by")
+                                else:
+                                    occupied_uuid = getattr(site, "occupied_material_uuid", None)
+                                    occupied_name = getattr(site, "occupied_by", None)
                                 if (
                                     occupied_uuid
                                     and occupied_uuid == getattr(original_instance, "unilabos_uuid", None)

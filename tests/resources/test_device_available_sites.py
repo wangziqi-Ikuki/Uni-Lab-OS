@@ -24,9 +24,12 @@ AVAILABLE_SITES = [
     {
         "index": "A1",
         "label": "A1",
-        "position": {"x": 1, "y": 2, "z": 3},
-        "size": {"width": 10, "height": 20, "depth": 30},
-        "rotation": {"x": 0, "y": 0, "z": 90},
+        "pose": {
+            "position": {"x": 1, "y": 2, "z": 0},
+            "position3d": {"x": 1, "y": 2, "z": 3},
+            "size": {"width": 10, "height": 20, "depth": 30},
+            "rotation": {"x": 0, "y": 0, "z": 90},
+        },
         "content_type": ["plate", "plate"],
         "allowed_resource_template_uuids": ["template-1"],
     }
@@ -60,9 +63,10 @@ def test_device_decorator_emits_root_available_sites_without_instance_identity()
     meta = get_device_meta(AvailableSitesDevice, "available_sites_test_device")
     assert meta is not None
     site = meta["available_sites"][0]
-    assert site["position_x"] == 1
-    assert site["length"] == 20
-    assert site["rotation_z"] == 90
+    assert site["pose"]["position"] == {"x": 1.0, "y": 2.0, "z": 0.0}
+    assert site["pose"]["position3d"] == {"x": 1.0, "y": 2.0, "z": 3.0}
+    assert site["pose"]["size"]["height"] == 20
+    assert site["pose"]["rotation"]["z"] == 90
     assert site["content_type"] == ["plate"]
     assert {"uuid", "material_uuid", "occupied_material_uuid", "template_name"}.isdisjoint(site)
 
@@ -102,8 +106,11 @@ def test_ast_scanner_parses_available_sites(tmp_path):
                 "",
                 "DEVICE_SITES = [{",
                 "    'label': 'slot-1',",
-                "    'position': {'x': 4, 'y': 5, 'z': 6},",
-                "    'size': {'width': 7, 'height': 8, 'depth': 9},",
+                "    'pose': {",
+                "        'position': {'x': 4, 'y': 5, 'z': 0},",
+                "        'position3d': {'x': 4, 'y': 5, 'z': 6},",
+                "        'size': {'width': 7, 'height': 8, 'depth': 9},",
+                "    },",
                 "}]",
                 "",
                 "@device(",
@@ -123,8 +130,9 @@ def test_ast_scanner_parses_available_sites(tmp_path):
     site = devices[0]["available_sites"][0]
     assert site["index"] == 0
     assert site["label"] == "slot-1"
-    assert (site["position_x"], site["position_y"], site["position_z"]) == (4, 5, 6)
-    assert (site["width"], site["length"], site["depth"]) == (7, 8, 9)
+    assert site["pose"]["position"] == {"x": 4.0, "y": 5.0, "z": 0.0}
+    assert site["pose"]["position3d"] == {"x": 4.0, "y": 5.0, "z": 6.0}
+    assert site["pose"]["size"] == {"width": 7.0, "height": 8.0, "depth": 9.0}
 
 
 def test_device_site_adapter_generates_identity_once_and_preserves_occupancy():
@@ -233,7 +241,7 @@ def test_device_site_adapter_rejects_fixed_definition_changes():
     )
 
     changed = normalize_available_sites(AVAILABLE_SITES)
-    changed[0]["width"] = 999
+    changed[0]["pose"]["size"]["width"] = 999
     with pytest.raises(ValueError, match="固定定义.*冲突"):
         apply_device_available_sites(
             device_config,

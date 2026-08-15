@@ -48,9 +48,10 @@ def test_material_creation_prepares_position_and_site_identity_before_write():
     template_site = {
         "index": "A1",
         "label": "A1",
-        "position_x": 10,
-        "position_y": 20,
-        "position_z": 30,
+        "pose": {
+            "position": {"x": 10, "y": 20, "z": 0},
+            "position3d": {"x": 10, "y": 20, "z": 30},
+        },
     }
     raw = _resource_payload(
         uuid="",
@@ -207,7 +208,7 @@ def test_plr_runtime_uuid_replacement_updates_site_sidecar_references():
     assert resource["extra"][EXTRA_SITES]["A1"] == resource["sites"][0]
 
 
-def test_legacy_site_is_promoted_to_flat_root_fields():
+def test_legacy_site_geometry_is_promoted_to_shared_pose():
     owner_uuid = str(uuid4())
     occupant_uuid = str(uuid4())
     resource = ResourceDict.model_validate(
@@ -238,14 +239,13 @@ def test_legacy_site_is_promoted_to_flat_root_fields():
     assert site["template_name"] == "StrictCarrier"
     assert site["material_uuid"] == owner_uuid
     assert site["occupied_material_uuid"] == occupant_uuid
-    assert (site["position_x"], site["position_y"], site["position_z"]) == (10.0, 20.0, 30.0)
-    assert (site["width"], site["length"], site["depth"]) == (40.0, 50.0, 60.0)
-    assert (site["rotation_x"], site["rotation_y"], site["rotation_z"]) == (1.0, 2.0, 3.0)
+    assert site["pose"]["position"] == {"x": 10.0, "y": 20.0, "z": 30.0}
+    assert site["pose"]["position3d"] == {"x": 10.0, "y": 20.0, "z": 30.0}
+    assert site["pose"]["size"] == {"width": 40.0, "height": 50.0, "depth": 60.0}
+    assert site["pose"]["rotation"] == {"x": 1.0, "y": 2.0, "z": 3.0}
     assert site["content_type"] == ["plate"]
     assert site["meta_data"]["legacy_fields"]["vendor_extension"] == {"rack": 7}
-    assert "position" not in site
-    assert "size" not in site
-    assert "rotation" not in site
+    assert {"position_x", "position_y", "position_z", "width", "length", "depth"}.isdisjoint(site)
     assert "occupied_by" not in site
     assert dumped["sites_initialized"] is True
 
@@ -299,8 +299,8 @@ def test_available_sites_are_compared_after_legacy_geometry_normalization():
     )
 
     assert resource.available_sites is not None
-    assert resource.available_sites[0].position_x == 1
-    assert resource.available_sites[0].length == 20
+    assert resource.available_sites[0].pose.position3d.x == 1
+    assert resource.available_sites[0].pose.size.height == 20
 
 
 def test_initialized_sites_must_match_available_site_fixed_definition():
@@ -310,7 +310,9 @@ def test_initialized_sites_must_match_available_site_fixed_definition():
             _resource_payload(
                 uuid=owner_uuid,
                 template_name="StrictCarrier",
-                available_sites=[{"index": "A1", "label": "A1", "width": 10}],
+                available_sites=[
+                    {"index": "A1", "label": "A1", "pose": {"size": {"width": 10}}}
+                ],
                 sites_initialized=True,
                 sites=[
                     {
@@ -320,7 +322,7 @@ def test_initialized_sites_must_match_available_site_fixed_definition():
                         "material_uuid": owner_uuid,
                         "index": "A1",
                         "label": "A1",
-                        "width": 11,
+                        "pose": {"size": {"width": 11}},
                     }
                 ],
             )
@@ -423,7 +425,10 @@ def test_site_model_preserves_large_root_lists(capacity):
             "material_uuid": owner_uuid,
             "index": index,
             "label": f"S{index}",
-            "position_x": float(index),
+            "pose": {
+                "position": {"x": float(index), "y": 0, "z": 0},
+                "position3d": {"x": float(index), "y": 0, "z": 0},
+            },
             "content_type": ["plate"],
             "meta_data": {"ordinal": index},
         }
@@ -441,7 +446,7 @@ def test_site_model_preserves_large_root_lists(capacity):
     assert restored.sites is not None
     assert len(restored.sites) == capacity
     if capacity:
-        assert restored.sites[-1].position_x == float(capacity - 1)
+        assert restored.sites[-1].pose.position3d.x == float(capacity - 1)
         assert restored.sites[-1].meta_data == {"ordinal": capacity - 1}
 
 
@@ -469,6 +474,7 @@ def test_itemized_carrier_uses_native_sites_and_injected_extra_metadata():
     extracted = extract_plr_sites(carrier, native)
     assert extracted is not None
     injected_site = extracted[0].model_copy(
+        deep=True,
         update={
             "content_type": ["plate"],
             "allowed_resource_template_uuids": ["template-1"],
@@ -476,6 +482,8 @@ def test_itemized_carrier_uses_native_sites_and_injected_extra_metadata():
             "meta_data": {"vendor": {"slot": "A1"}},
         }
     )
+    injected_site.pose.position.x = 101
+    injected_site.pose.position.y = 102
     apply_plr_site_metadata(carrier, {carrier.name: [injected_site, extracted[1]]})
 
     assert carrier.unilabos_extra[EXTRA_SITES]["A1"]["uuid"] == injected_site.uuid
@@ -486,6 +494,7 @@ def test_itemized_carrier_uses_native_sites_and_injected_extra_metadata():
     assert restored[0].allowed_resource_template_uuids == ["template-1"]
     assert restored[0].parent_link == "deck/main"
     assert restored[0].meta_data == {"vendor": {"slot": "A1"}}
+    assert restored[0].pose.position.model_dump() == {"x": 101.0, "y": 102.0, "z": 0.0}
 
 
 def test_itemized_carrier_sidecar_cannot_hide_missing_native_site():
@@ -525,12 +534,11 @@ def test_itemized_carrier_deserialization_adapter_uses_native_shape():
         index=0,
         label="A1",
         occupied_material_uuid=occupant_uuid,
-        position_x=1,
-        position_y=2,
-        position_z=3,
-        width=4,
-        length=5,
-        depth=6,
+        pose={
+            "position": {"x": 101, "y": 102, "z": 0},
+            "position3d": {"x": 1, "y": 2, "z": 3},
+            "size": {"width": 4, "height": 5, "depth": 6},
+        },
         content_type=["tube"],
     )
 
@@ -560,12 +568,11 @@ def test_plr_serialized_site_boundary_has_only_native_fields():
         label="T8",
         visible=False,
         occupied_material_uuid=str(uuid4()),
-        position_x=1,
-        position_y=2,
-        position_z=3,
-        width=4,
-        length=5,
-        depth=6,
+        pose={
+            "position": {"x": 101, "y": 102, "z": 0},
+            "position3d": {"x": 1, "y": 2, "z": 3},
+            "size": {"width": 4, "height": 5, "depth": 6},
+        },
         content_type=["plate", "plate"],
         allowed_resource_template_uuids=["template-1"],
         meta_data={"vendor": "kept-in-ResourceSite"},
@@ -589,6 +596,7 @@ def test_plr_serialized_site_boundary_has_only_native_fields():
         "size",
         "content_type",
     }
+    assert site.pose.position.model_dump() == {"x": 101.0, "y": 102.0, "z": 0.0}
     with pytest.raises(ValidationError, match="extra_forbidden"):
         PLRSerializedSite.model_validate({**native, "uuid": site.uuid})
     with pytest.raises(ValidationError, match="Field required"):
@@ -605,12 +613,11 @@ def test_plr_site_adapter_metadata_requires_exact_bidirectional_match():
         index=0,
         label="T1",
         occupied_material_uuid=occupant_uuid,
-        position_x=1,
-        position_y=2,
-        position_z=3,
-        width=4,
-        length=5,
-        depth=6,
+        pose={
+            "position": {"x": 101, "y": 102, "z": 0},
+            "position3d": {"x": 1, "y": 2, "z": 3},
+            "size": {"width": 4, "height": 5, "depth": 6},
+        },
         content_type=["plate"],
     )
     plate = Resource("plate-1", 1, 1, 1)
@@ -673,8 +680,8 @@ def test_prcxi_deck_uses_resource_sites_and_serializes_plr_boundary():
 
     assert len(deck.sites) == 1
     assert isinstance(deck.sites[0], ResourceSite)
-    assert deck.sites[0].position_x == 10
-    assert deck.sites[0].length == 50
+    assert deck.sites[0].pose.position3d.x == 10
+    assert deck.sites[0].pose.size.height == 50
     serialized_sites = deck.serialize()["sites"]
     assert serialized_sites == [PLRSerializedSite.model_validate(native_site).model_dump()]
     assert {"uuid", "material_uuid", "template_name", "index"}.isdisjoint(serialized_sites[0])
@@ -710,12 +717,11 @@ def test_prcxi_resource_sites_remain_canonical_for_constructor():
         index=0,
         label="T1",
         occupied_material_uuid=occupant_uuid,
-        position_x=1,
-        position_y=2,
-        position_z=3,
-        width=4,
-        length=5,
-        depth=6,
+        pose={
+            "position": {"x": 101, "y": 102, "z": 0},
+            "position3d": {"x": 1, "y": 2, "z": 3},
+            "size": {"width": 4, "height": 5, "depth": 6},
+        },
         content_type=["plate"],
     )
 
@@ -748,6 +754,9 @@ def test_standard_plr_carrier_site_roundtrip_preserves_identity_and_metadata():
     assert site.label == "slot-A"
     assert site.material_uuid == carrier.unilabos_uuid
     assert site.occupied_material_uuid == occupant.unilabos_uuid
+    assert site.pose.position.model_dump() == {"x": 1.0, "y": 2.0, "z": 3.0}
+    assert site.pose.position3d.model_dump() == {"x": 1.0, "y": 2.0, "z": 3.0}
+    assert site.pose.size.model_dump() == {"depth": 5.0, "width": 10.0, "height": 20.0}
     loaded = ResourceTreeSet.load(tree.dump())
     assert loaded.root_nodes[0].res_content.sites[0] == site
 
@@ -839,7 +848,7 @@ def test_graphio_keeps_protocol_fields_at_resource_root():
 
     assert dumped["template_name"] == "StrictCarrier"
     assert dumped["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
-    assert dumped["sites"][0]["position_x"] == 4.0
+    assert dumped["sites"][0]["pose"]["position3d"]["x"] == 4.0
     assert dumped["config"]["vendor_config"] == "driver-only"
     assert "sites" not in dumped["config"]
     assert "template_name" not in dumped["config"]
@@ -876,7 +885,11 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
             },
             "template_name": "StrictCarrier",
             "available_sites": [
-                {"index": "A1", "label": "A1", "position_x": 1}
+                {
+                    "index": "A1",
+                    "label": "A1",
+                    "pose": {"position": {"x": 1}, "position3d": {"x": 1}},
+                }
             ],
             "sites": [
                 ResourceSite(
@@ -885,13 +898,13 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
                     material_uuid=owner_uuid,
                     index="A1",
                     label="A1",
-                    position_x=1,
+                    pose={"position": {"x": 1}, "position3d": {"x": 1}},
                 )
             ],
             "sites_initialized": True,
         }
     )
 
-    assert config["available_sites"][0]["position_x"] == 1
+    assert config["available_sites"][0]["pose"]["position3d"]["x"] == 1
     assert config["sites"][0]["uuid"] == site_uuid
     assert config["sites_initialized"] is True

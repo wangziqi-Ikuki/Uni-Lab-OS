@@ -125,12 +125,11 @@ class PRCXI9300Deck(Deck):
                 label=f"T{index + 1}",
                 visible=True,
                 occupied_material_uuid=None,
-                position_x=x,
-                position_y=y,
-                position_z=z,
-                width=cls._DEFAULT_SITE_SIZE["width"],
-                length=cls._DEFAULT_SITE_SIZE["height"],
-                depth=cls._DEFAULT_SITE_SIZE["depth"],
+                pose={
+                    "size": cls._DEFAULT_SITE_SIZE,
+                    "position": {"x": x, "y": y, "z": z},
+                    "position3d": {"x": x, "y": y, "z": z},
+                },
                 content_type=list(cls._DEFAULT_CONTENT_TYPE),
             )
             for index, (x, y, z) in enumerate(cls._DEFAULT_SITE_POSITIONS)
@@ -228,12 +227,11 @@ class PRCXI9300Deck(Deck):
                             label=native.label,
                             visible=native.visible,
                             occupied_material_uuid=None,
-                            position_x=native.position.x,
-                            position_y=native.position.y,
-                            position_z=native.position.z,
-                            width=native.size.width,
-                            length=native.size.height,
-                            depth=native.size.depth,
+                            pose={
+                                "size": native.size.model_dump(),
+                                "position": native.position.model_dump(),
+                                "position3d": native.position.model_dump(),
+                            },
                             content_type=list(native.content_type),
                         )
                     )
@@ -249,7 +247,11 @@ class PRCXI9300Deck(Deck):
 
     def _get_site_location(self, idx: int) -> Coordinate:
         site = self.sites[idx]
-        return Coordinate(site.position_x, site.position_y, site.position_z)
+        return Coordinate(
+            site.pose.position3d.x,
+            site.pose.position3d.y,
+            site.pose.position3d.z,
+        )
 
     def _get_site_resource(self, idx: int) -> Optional[Resource]:
         site_loc = self._get_site_location(idx)

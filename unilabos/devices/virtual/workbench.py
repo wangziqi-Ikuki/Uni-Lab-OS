@@ -126,8 +126,11 @@ VIRTUAL_WORKBENCH_AVAILABLE_SITES = [
     {
         "index": 1,
         "label": "heating_station_1",
-        "position": {"x": 100.0, "y": 100.0, "z": 0.0},
-        "size": {"width": 100.0, "height": 100.0, "depth": 20.0},
+        "pose": {
+            "position": {"x": 100.0, "y": 100.0, "z": 0.0},
+            "position3d": {"x": 100.0, "y": 100.0, "z": 0.0},
+            "size": {"width": 100.0, "height": 100.0, "depth": 20.0},
+        },
         "content_type": ["workbench_material"],
         "parent_link": "heating_station_1",
         "description": "虚拟工作台加热位 1",
@@ -136,8 +139,11 @@ VIRTUAL_WORKBENCH_AVAILABLE_SITES = [
     {
         "index": 2,
         "label": "heating_station_2",
-        "position": {"x": 250.0, "y": 100.0, "z": 0.0},
-        "size": {"width": 100.0, "height": 100.0, "depth": 20.0},
+        "pose": {
+            "position": {"x": 250.0, "y": 100.0, "z": 0.0},
+            "position3d": {"x": 250.0, "y": 100.0, "z": 0.0},
+            "size": {"width": 100.0, "height": 100.0, "depth": 20.0},
+        },
         "content_type": ["workbench_material"],
         "parent_link": "heating_station_2",
         "description": "虚拟工作台加热位 2",
@@ -146,8 +152,11 @@ VIRTUAL_WORKBENCH_AVAILABLE_SITES = [
     {
         "index": 3,
         "label": "heating_station_3",
-        "position": {"x": 400.0, "y": 100.0, "z": 0.0},
-        "size": {"width": 100.0, "height": 100.0, "depth": 20.0},
+        "pose": {
+            "position": {"x": 400.0, "y": 100.0, "z": 0.0},
+            "position3d": {"x": 400.0, "y": 100.0, "z": 0.0},
+            "size": {"width": 100.0, "height": 100.0, "depth": 20.0},
+        },
         "content_type": ["workbench_material"],
         "parent_link": "heating_station_3",
         "description": "虚拟工作台加热位 3",

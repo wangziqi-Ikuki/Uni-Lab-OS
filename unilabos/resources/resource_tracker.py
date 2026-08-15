@@ -30,8 +30,19 @@ from unilabos.resources.resource_state import (
     load_all_state_with_unilabos,
     serialize_all_state_with_unilabos,
 )
+from unilabos.resources.resource_pose import (
+    ResourceDictPosition,
+    ResourceDictPositionObject,
+    ResourceDictPositionObjectType,
+    ResourceDictPositionScale,
+    ResourceDictPositionScaleType,
+    ResourceDictPositionSize,
+    ResourceDictPositionSizeType,
+    ResourceDictPositionType,
+)
 from unilabos.resources.site_definition import (
     SiteDefinition,
+    normalize_site_pose_payload,
     normalize_available_sites,
     sync_available_sites,
 )
@@ -59,71 +70,6 @@ class LabSample(TypedDict):
     sample_uuid: str
     oss_path: str
     extra: Dict[str, Any]
-
-
-class ResourceDictPositionSizeType(TypedDict):
-    depth: float
-    width: float
-    height: float
-
-
-class ResourceDictPositionSize(BaseModel):
-    depth: float = Field(description="Depth", default=0.0)  # z
-    width: float = Field(description="Width", default=0.0)  # x
-    height: float = Field(description="Height", default=0.0)  # y
-
-
-class ResourceDictPositionScaleType(TypedDict):
-    x: float
-    y: float
-    z: float
-
-
-class ResourceDictPositionScale(BaseModel):
-    x: float = Field(description="x scale", default=0.0)
-    y: float = Field(description="y scale", default=0.0)
-    z: float = Field(description="z scale", default=0.0)
-
-
-class ResourceDictPositionObjectType(TypedDict):
-    x: float
-    y: float
-    z: float
-
-
-class ResourceDictPositionObject(BaseModel):
-    x: float = Field(description="X coordinate", default=0.0)
-    y: float = Field(description="Y coordinate", default=0.0)
-    z: float = Field(description="Z coordinate", default=0.0)
-
-
-class ResourceDictPositionType(TypedDict):
-    size: ResourceDictPositionSizeType
-    scale: ResourceDictPositionScaleType
-    layout: Literal["2d", "x-y", "z-y", "x-z"]
-    position: ResourceDictPositionObjectType
-    position3d: ResourceDictPositionObjectType
-    rotation: ResourceDictPositionObjectType
-    cross_section_type: Literal["rectangle", "circle", "rounded_rectangle"]
-
-
-class ResourceDictPosition(BaseModel):
-    size: ResourceDictPositionSize = Field(description="Resource size", default_factory=ResourceDictPositionSize)
-    scale: ResourceDictPositionScale = Field(description="Resource scale", default_factory=ResourceDictPositionScale)
-    layout: Literal["2d", "x-y", "z-y", "x-z"] = Field(description="Resource layout", default="x-y")
-    position: ResourceDictPositionObject = Field(
-        description="Resource position", default_factory=ResourceDictPositionObject
-    )
-    position3d: ResourceDictPositionObject = Field(
-        description="Resource position in 3D space", default_factory=ResourceDictPositionObject
-    )
-    rotation: ResourceDictPositionObject = Field(
-        description="Resource rotation", default_factory=ResourceDictPositionObject
-    )
-    cross_section_type: Literal["rectangle", "circle", "rounded_rectangle"] = Field(
-        description="Cross section type", default="rectangle"
-    )
-    extra: Optional[Dict[str, Any]] = Field(description="Extra data", default=None)
 
 
 class PLRSerializedSitePosition(BaseModel):
@@ -211,15 +157,7 @@ class ResourceSiteType(TypedDict, total=False):
     label: str
     visible: bool
     occupied_material_uuid: Optional[str]
-    position_x: float
-    position_y: float
-    position_z: float
-    width: float
-    length: float
-    depth: float
-    rotation_x: float
-    rotation_y: float
-    rotation_z: float
+    pose: ResourceDictPositionType
     content_type: List[str]
     allowed_resource_template_uuids: List[str]
     parent_link: str
@@ -230,8 +168,8 @@ class ResourceSiteType(TypedDict, total=False):
 class ResourceSite(BaseModel):
     """严格的载架 Site 协议模型。
 
-    Site 的位置、尺寸和旋转全部是 Site 根字段。旧版嵌套的
-    ``position/size/rotation`` 仅在反序列化时迁移，规范序列化不会再输出。
+    Site 与物料复用同一个 ``pose``，完整保存 2D/3D 位置、尺寸、旋转、缩放和
+    布局。旧版扁平几何字段仅在反序列化时迁移，规范序列化不会再输出。
     """
 
     model_config = ConfigDict(
@@ -250,15 +188,7 @@ class ResourceSite(BaseModel):
     label: str
     visible: bool = True
     occupied_material_uuid: Optional[str] = None
-    position_x: float = 0.0
-    position_y: float = 0.0
-    position_z: float = 0.0
-    width: float = Field(default=0.0, ge=0.0)
-    length: float = Field(default=0.0, ge=0.0)
-    depth: float = Field(default=0.0, ge=0.0)
-    rotation_x: float = 0.0
-    rotation_y: float = 0.0
-    rotation_z: float = 0.0
+    pose: ResourceDictPosition = Field(default_factory=ResourceDictPosition)
     content_type: List[str] = Field(default_factory=list)
     allowed_resource_template_uuids: List[str] = Field(default_factory=list)
     parent_link: str = ""
@@ -273,42 +203,8 @@ class ResourceSite(BaseModel):
         if not isinstance(value, dict):
             raise ValueError("Site 必须是对象")
 
-        site = copy.deepcopy(value)
+        site = normalize_site_pose_payload(value)
         is_legacy = "schema_version" not in site
-
-        def promote_xyz(source_key: str, target_prefix: str = "") -> None:
-            nested = site.pop(source_key, None)
-            if nested is None:
-                return
-            if not isinstance(nested, dict):
-                raise ValueError(f"Site.{source_key} 必须是对象")
-            for axis in ("x", "y", "z"):
-                if axis not in nested:
-                    continue
-                target = f"{target_prefix}{axis}"
-                if target in site and float(site[target]) != float(nested[axis]):
-                    raise ValueError(f"Site.{target} 与旧字段 {source_key}.{axis} 冲突")
-                site.setdefault(target, nested[axis])
-
-        promote_xyz("position", "position_")
-        promote_xyz("rotation", "rotation_")
-
-        size = site.pop("size", None)
-        if size is not None:
-            if not isinstance(size, dict):
-                raise ValueError("Site.size 必须是对象")
-            size_mapping = {
-                "width": "width",
-                "height": "length",
-                "length": "length",
-                "depth": "depth",
-            }
-            for old_key, target in size_mapping.items():
-                if old_key not in size:
-                    continue
-                if target in site and float(site[target]) != float(size[old_key]):
-                    raise ValueError(f"Site.{target} 与旧字段 size.{old_key} 冲突")
-                site.setdefault(target, size[old_key])
 
         occupied_by = site.pop("occupied_by", None)
         if occupied_by:
@@ -398,7 +294,7 @@ def resource_site_to_plr_site(
     *,
     occupied_by: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """把规范 Site 投影成 PLR ``sites[]`` 边界格式。"""
+    """把 Site 的 pose.position3d/size 投影成 PLR ``sites[]`` 边界格式。"""
 
     normalized = site if isinstance(site, ResourceSite) else ResourceSite.model_validate(site)
     return PLRSerializedSite(
@@ -406,14 +302,14 @@ def resource_site_to_plr_site(
         visible=normalized.visible,
         occupied_by=occupied_by,
         position=PLRSerializedSitePosition(
-            x=normalized.position_x,
-            y=normalized.position_y,
-            z=normalized.position_z,
+            x=normalized.pose.position3d.x,
+            y=normalized.pose.position3d.y,
+            z=normalized.pose.position3d.z,
         ),
         size=PLRSerializedSiteSize(
-            width=normalized.width,
-            height=normalized.length,
-            depth=normalized.depth,
+            width=normalized.pose.size.width,
+            height=normalized.pose.size.height,
+            depth=normalized.pose.size.depth,
         ),
         content_type=list(normalized.content_type),
     ).model_dump()
@@ -1000,19 +896,15 @@ def _merge_native_site_with_sidecar(
     if native.uuid != injected.uuid:
         raise ValueError(f"载架 {resource.name} 的 Site {label} uuid 与 sidecar 冲突")
 
-    # 原生结构负责运行时几何、可见性和占用关系；sidecar 负责协议身份及扩展元数据。
+    # 原生结构只携带 PLR 能表达的三维位置和尺寸；完整 2D/3D pose 仍以 sidecar 为准。
     merged = injected.model_dump()
-    for field_name in (
-        "visible",
-        "occupied_material_uuid",
-        "position_x",
-        "position_y",
-        "position_z",
-        "width",
-        "length",
-        "depth",
-    ):
+    for field_name in ("visible", "occupied_material_uuid"):
         merged[field_name] = getattr(native, field_name)
+    merged_pose = copy.deepcopy(merged["pose"])
+    native_pose = native.pose.model_dump()
+    merged_pose["position3d"] = copy.deepcopy(native_pose["position3d"])
+    merged_pose["size"] = copy.deepcopy(native_pose["size"])
+    merged["pose"] = merged_pose
     return ResourceSite.model_validate(merged)
 
 
@@ -1096,15 +988,28 @@ def extract_plr_sites(
             "label": str(getattr(site_holder, "name", site_index)),
             "visible": bool(getattr(site_holder, "visible", metadata.get("visible", True))),
             "occupied_material_uuid": _ensure_plr_uuid(held_resource),
-            "position_x": getattr(location, "x", 0.0) if location is not None else 0.0,
-            "position_y": getattr(location, "y", 0.0) if location is not None else 0.0,
-            "position_z": getattr(location, "z", 0.0) if location is not None else 0.0,
-            "width": site_holder.get_size_x(),
-            "length": site_holder.get_size_y(),
-            "depth": site_holder.get_size_z(),
-            "rotation_x": getattr(rotation, "x", 0.0) if rotation is not None else 0.0,
-            "rotation_y": getattr(rotation, "y", 0.0) if rotation is not None else 0.0,
-            "rotation_z": getattr(rotation, "z", 0.0) if rotation is not None else 0.0,
+            "pose": {
+                "size": {
+                    "width": site_holder.get_size_x(),
+                    "height": site_holder.get_size_y(),
+                    "depth": site_holder.get_size_z(),
+                },
+                "position": {
+                    "x": getattr(location, "x", 0.0) if location is not None else 0.0,
+                    "y": getattr(location, "y", 0.0) if location is not None else 0.0,
+                    "z": getattr(location, "z", 0.0) if location is not None else 0.0,
+                },
+                "position3d": {
+                    "x": getattr(location, "x", 0.0) if location is not None else 0.0,
+                    "y": getattr(location, "y", 0.0) if location is not None else 0.0,
+                    "z": getattr(location, "z", 0.0) if location is not None else 0.0,
+                },
+                "rotation": {
+                    "x": getattr(rotation, "x", 0.0) if rotation is not None else 0.0,
+                    "y": getattr(rotation, "y", 0.0) if rotation is not None else 0.0,
+                    "z": getattr(rotation, "z", 0.0) if rotation is not None else 0.0,
+                },
+            },
             "content_type": list(
                 getattr(site_holder, "content_type", None)
                 or metadata.get("content_type", [])
