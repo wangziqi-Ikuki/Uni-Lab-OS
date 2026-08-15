@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "note": "Generated from committed Markdown sources; no credentials or private databases included.",
+  "artifacts": [
+    {
+      "file": "GOAI-开放探索-初赛问题定义-UniLabOS-Agent-Lab.pdf",
+      "bytes": 115159,
+      "sha256": "e907d46b4a372db63c998e8e52abeef9cab6d1c3ad9403d59daed43641585c45"
+    },
+    {
+      "file": "GOAI-开放探索-初赛问题定义-UniLabOS-Agent-Lab.docx",
+      "bytes": 42738,
+      "sha256": "cd54fbe58181893031bf8414e5a46a8f8f72bed23dd3deda485bd7f6e5121ce7"
+    },
+    {
+      "file": "GOAI-UniLabOS-Agent-Lab-项目一页纸.pdf",
+      "bytes": 68827,
+      "sha256": "31c44c3aa1f7923724b980fd575989d10ea044ad057d295670258a481187d69d"
+    },
+    {
+      "file": "GOAI-UniLabOS-Agent-Lab-项目一页纸.docx",
+      "bytes": 38671,
+      "sha256": "8ceb6fce6a531e821ee68b2a72b761326a270b53f5e757ea2255865363f15881"
+    }
+  ]
+}

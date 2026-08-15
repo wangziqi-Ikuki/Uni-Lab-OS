@@ -1,0 +1,92 @@
+{
+  "evidence_version": 1,
+  "captured_at": "2026-08-16T03:00:00+08:00",
+  "claim_scope": "control-loop feasibility only; not a discovered operating window",
+  "software": {
+    "backend_branch": "feat/goai-agent-lab-explorer",
+    "backend_commit": "5ea2ceca",
+    "frontend_branch": "feat/goai-agent-lab-explorer-ui",
+    "frontend_commit": "4147e4f"
+  },
+  "agent": {
+    "provider": "openai_compatible",
+    "model": "deepseek-v4-flash",
+    "thinking": "disabled",
+    "session_uuid": "4442a86e-27ae-4708-9656-e6a4bfecdfd9"
+  },
+  "environment_observation": {
+    "host_node_id": "goai_host",
+    "scheduler": "ready",
+    "hostlink_role": "host",
+    "slave_online": true,
+    "device_id": "MockPump1",
+    "transport": "ros",
+    "action": "set_position",
+    "goal_schema": {
+      "position": "number (mL)",
+      "max_velocity": "number (mL/s)"
+    },
+    "initial_state": {
+      "position": 0.0,
+      "current_volume": 0.0,
+      "remaining_capacity": 25.0,
+      "status": "Idle"
+    }
+  },
+  "proposal": {
+    "tool": "invoke_device_action",
+    "risk": "execute",
+    "requires_approval": true,
+    "workflow_id": "goai-agent-live-action",
+    "params": {
+      "position": 3.25,
+      "max_velocity": 5.0
+    },
+    "state_before_approval": "awaiting_approval",
+    "side_effect_observed_before_approval": false
+  },
+  "approval": {
+    "tool_call_uuid": "4c75ef69-620c-49ca-8604-5d2ca00d5db7",
+    "reason": "GOAI live demo operator approved virtual device action",
+    "final_tool_state": "succeeded"
+  },
+  "execution": {
+    "path": [
+      "OpenLab Agent Lab",
+      "Host Agent API",
+      "Host Scheduler",
+      "HostNode",
+      "ROS Action",
+      "Slave MockPump1",
+      "feedback/result",
+      "Host SQLite and REST/SSE"
+    ],
+    "workflow_state": "success",
+    "job_state": "success",
+    "actual_seconds": 1.013,
+    "result": {
+      "success": true,
+      "final_position": 3.25,
+      "final_volume": 3.25
+    },
+    "persisted_device_state": {
+      "position": 3.25,
+      "current_volume": 3.25,
+      "remaining_capacity": 21.75,
+      "max_velocity": 5.0,
+      "status": "Idle"
+    }
+  },
+  "negative_signal_and_fix": {
+    "observation": "the first all-device action listing found the remote Slave but could not enumerate its actions, while direct schema lookup worked",
+    "diagnosis": "remote actions existed in HostNode action mappings and ROS clients but were not included by the summary enumerator",
+    "fix_commit": "5ea2ceca",
+    "verification": "Host now returns 16 remote actions for MockPump1; focused Agent and remote-device tests pass"
+  },
+  "redactions": [
+    "API key",
+    "host machine name",
+    "local absolute paths",
+    "raw environment variables"
+  ]
+}

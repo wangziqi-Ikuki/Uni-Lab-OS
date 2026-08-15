@@ -1,0 +1,41 @@
+{
+  "evidence_version": 1,
+  "test": "tests/networking/test_workflow_host_slave_e2e.py::test_ui_workflow_handle_roundtrip_through_host_and_slave",
+  "command": "UNILAB_NETWORKING_TEST=1 pytest -q tests/networking/test_workflow_host_slave_e2e.py",
+  "result": "1 passed in 30.81s",
+  "topology": {
+    "host_graph": "empty_devices.json",
+    "slave_graph": "mock_pump.json",
+    "hostlink": "directed loopback on a dynamically allocated TCP port",
+    "ros": "Cyclone DDS directed loopback",
+    "device_id": "MockPump1"
+  },
+  "wire_payload": {
+    "source": {
+      "action": "set_position",
+      "position": 7.5,
+      "max_velocity": 5.0
+    },
+    "target": {
+      "action": "set_position",
+      "original_sentinel_position": 1.0,
+      "max_velocity": 5.0
+    },
+    "handle": {
+      "source_data_source": "executor",
+      "source_data_key": "final_position",
+      "target_data_source": "handle",
+      "target_data_key": "position"
+    }
+  },
+  "verified": [
+    "Slave registers with Host control plane and HostNode sees it over ROS",
+    "the Edge UI wire payload is accepted by POST /api/v1/scheduler/workflows",
+    "Host Scheduler sends each job through HostNode ROS Action, not HostLink RPC",
+    "source job succeeds with final_position 7.5",
+    "UUID handle overwrites target sentinel 1.0 with source final_position 7.5",
+    "target job succeeds with final_position 7.5",
+    "two completed jobs are persisted in Host workflow history",
+    "legacy job-result consumers receive the same target result"
+  ]
+}
