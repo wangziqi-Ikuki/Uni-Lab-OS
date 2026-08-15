@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import pytest
 from pylabrobot.resources import Coordinate, Rotation
 from pylabrobot import serializer as plr_serializer
 
@@ -208,3 +209,78 @@ def test_plr_resource_without_location_preserves_unknown_position(monkeypatch):
         [restored], known_newly_created=True
     ).root_nodes[0].res_content
     assert roundtripped.position is None
+
+
+@pytest.mark.parametrize("legacy_source", ["config", "data"])
+def test_resource_tree_set_missing_metadata_sidecar_allows_legacy_promotion(
+    monkeypatch, legacy_source
+):
+    container = RegularContainer(
+        name=f"legacy_{legacy_source}_beaker",
+        size_x=10,
+        size_y=10,
+        size_z=20,
+        max_volume=100.0,
+    )
+    container.unilabos_uuid = str(uuid4())
+    container.unilabos_extra = {EXTRA_RESOURCE_CLASS: "BeakerTemplate"}
+    legacy_meta_data = {"vendor": {"lot": f"legacy-{legacy_source}"}}
+
+    if legacy_source == "config":
+        original_serialize = container.serialize
+
+        def serialize_with_legacy_meta_data():
+            serialized = original_serialize()
+            serialized["meta_data"] = legacy_meta_data
+            return serialized
+
+        monkeypatch.setattr(container, "serialize", serialize_with_legacy_meta_data)
+    else:
+        container._unilabos_state = {"meta_data": legacy_meta_data}
+
+    tree_resource = ResourceTreeSet.from_plr_resources(
+        [container], known_newly_created=True
+    ).root_nodes[0].res_content
+    assert tree_resource.meta_data == legacy_meta_data
+    assert "meta_data" not in tree_resource.config
+    assert "meta_data" not in tree_resource.data
+
+
+@pytest.mark.parametrize("legacy_source", ["config", "data"])
+def test_graphio_plr_missing_metadata_sidecar_allows_legacy_promotion(
+    monkeypatch, legacy_source
+):
+    graphio = pytest.importorskip(
+        "unilabos.resources.graphio",
+        reason="GraphIO 依赖 ROS Jazzy 生成的 unilabos_msgs",
+        exc_type=ImportError,
+    )
+    container = RegularContainer(
+        name=f"legacy_graphio_{legacy_source}_beaker",
+        size_x=10,
+        size_y=10,
+        size_z=20,
+        max_volume=100.0,
+    )
+    container.unilabos_uuid = str(uuid4())
+    container.unilabos_extra = {EXTRA_RESOURCE_CLASS: "BeakerTemplate"}
+    legacy_meta_data = {"vendor": {"lot": f"legacy-{legacy_source}"}}
+
+    if legacy_source == "config":
+        original_serialize = container.serialize
+
+        def serialize_with_legacy_meta_data():
+            serialized = original_serialize()
+            serialized["meta_data"] = legacy_meta_data
+            return serialized
+
+        monkeypatch.setattr(container, "serialize", serialize_with_legacy_meta_data)
+    else:
+        container._unilabos_state = {"meta_data": legacy_meta_data}
+
+    graph_payload = graphio.resource_plr_to_ulab(container)
+    assert "meta_data" not in graph_payload
+    graph_resource = ResourceDict.model_validate(graph_payload)
+    assert graph_resource.meta_data == legacy_meta_data
+    assert "meta_data" not in graph_resource.config
+    assert "meta_data" not in graph_resource.data
