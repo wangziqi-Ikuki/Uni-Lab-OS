@@ -3,6 +3,11 @@
 核对来源：2026-08-13 上传的《GOAI 赛道三参赛手册（最终版）》、开放探索赛题官方分享
 材料，以及赛事页面。赛程可能调整，实际提交前仍需以赛事平台通知为准。
 
+**日期冲突提示。** 2026-08-13 PDF 把复赛截止写为 **9 月 3 日**；2026-08-16 访问的官网
+AI for Research 页面出现“8 月 25 日—9 月 23 日”的复赛范围，与 9 月 22 日决赛也有重叠。
+本清单保守采用 PDF 的 9 月 3 日，不把官网疑似排版/更新错误当作延期；务必在入围通知后向
+组委会确认。
+
 ## 时间与必交物
 
 | 阶段 | 日期 | 必交物 | 本项目状态 |
@@ -58,6 +63,7 @@
 
 - 赛道页：<https://www.goaihz.com/tracks?track=ai4s>
 - 赛事平台：<https://ailc.datawhale.cn/hall/group/100001092/task/100001283>
-- 官方视频：<https://www.bilibili.com/video/BV1x1GG65EC6>
+- AI for Research 材料科学算法子题视频（不是开放探索专场）：
+  <https://www.bilibili.com/video/BV1x1GG65EC6>
 - 官方资料 Wiki：<https://gxyo924nvbq.feishu.cn/wiki/FPLXwnqXmiPvTdktZPvcbhvknvv>
 - 赛事条款：<https://www.goaihz.com/terms>

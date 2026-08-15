@@ -133,4 +133,4 @@ LLM 输出不稳定：固定温度/版本、保留种子参照，所有动作先
 2022, DOI: 10.1021/acs.accounts.2c00220。 [2] Völker et al., *Self-Driving Laboratories for
 Chemistry and Materials Science*, Chemical Reviews, 2024, DOI: 10.1021/acs.chemrev.4c00055。
 [3] GOAI 赛道三参赛指南（2026-08-13 获取），开放探索赛题第 5.2、6、7.2 节。
-[4] GOAI 开放探索赛题官方分享材料与 Bilibili 视频 BV1x1GG65EC6。
+[4] GOAI《开放探索赛题解读分享材料》（2026-08-13 获取）。
