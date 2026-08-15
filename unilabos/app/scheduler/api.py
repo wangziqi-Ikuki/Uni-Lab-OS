@@ -211,40 +211,72 @@ def create_scheduler_router(
             result["ros"] = hello.get("ros")
         return result
 
-    # 旧接口把一次执行错误命名成 Workflow。共享前端 Interface 中 /workflows
-    # 只表示定义，执行统一由 /workflow-tasks 表示；旧形状仅供显式兼容测试。
+    # `/workflows` is the Backend-shaped definition CRUD authority.  Edge's
+    # executable DAG snapshot has a separate namespace so an Editor payload can
+    # never be accepted as a definition merely because router order changed.
+    def _submit_workflow(body: WorkflowSubmitIn) -> Dict[str, Any]:
+        spec = spec_from_dict(body.model_dump())
+        try:
+            return _sched().submit_workflow(spec)
+        except WorkflowCycleError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _all_workflows() -> Dict[str, Any]:
+        return _sched().snapshot()
+
+    def _workflow_detail(workflow_id: str) -> Dict[str, Any]:
+        snap = _sched().workflow_snapshot(workflow_id)
+        if snap is None:
+            raise HTTPException(
+                status_code=404, detail=f"workflow {workflow_id} not found"
+            )
+        return snap
+
+    def _cancel_workflow(workflow_id: str) -> Dict[str, Any]:
+        if not _sched().cancel_workflow(workflow_id):
+            raise HTTPException(
+                status_code=404, detail=f"workflow {workflow_id} not found"
+            )
+        return {"workflow_id": workflow_id, "state": "canceled"}
+
+    @router.post("/scheduler/workflows")
+    def submit_scheduler_workflow(body: WorkflowSubmitIn) -> Dict[str, Any]:
+        return _submit_workflow(body)
+
+    @router.get("/scheduler/workflows")
+    def all_scheduler_workflows() -> Dict[str, Any]:
+        return _all_workflows()
+
+    @router.get("/scheduler/workflows/{workflow_id}")
+    def scheduler_workflow_detail(workflow_id: str) -> Dict[str, Any]:
+        return _workflow_detail(workflow_id)
+
+    @router.post("/scheduler/workflows/{workflow_id}/cancel")
+    def cancel_scheduler_workflow(workflow_id: str) -> Dict[str, Any]:
+        return _cancel_workflow(workflow_id)
+
+    # Standalone/legacy scheduler deployments may explicitly retain the old
+    # aliases.  The embedded Host passes False, so these never collide with the
+    # shared Workflow Interface mounted by `web.server`.
     if include_execution_shaped_workflow_routes:
 
         @router.post("/workflows")
         def submit_workflow(body: WorkflowSubmitIn) -> Dict[str, Any]:
-            spec = spec_from_dict(body.model_dump())
-            try:
-                return _sched().submit_workflow(spec)
-            except WorkflowCycleError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-            except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return _submit_workflow(body)
 
         @router.get("/workflows")
         def all_workflows() -> Dict[str, Any]:
-            return _sched().snapshot()
+            return _all_workflows()
 
         @router.get("/workflows/{workflow_id}")
         def workflow_detail(workflow_id: str) -> Dict[str, Any]:
-            snap = _sched().workflow_snapshot(workflow_id)
-            if snap is None:
-                raise HTTPException(
-                    status_code=404, detail=f"workflow {workflow_id} not found"
-                )
-            return snap
+            return _workflow_detail(workflow_id)
 
         @router.post("/workflows/{workflow_id}/cancel")
         def cancel_workflow(workflow_id: str) -> Dict[str, Any]:
-            if not _sched().cancel_workflow(workflow_id):
-                raise HTTPException(
-                    status_code=404, detail=f"workflow {workflow_id} not found"
-                )
-            return {"workflow_id": workflow_id, "state": "canceled"}
+            return _cancel_workflow(workflow_id)
 
     @router.post("/jobs/{job_id}/finish")
     def finish_job(job_id: str, body: JobFinishIn) -> Dict[str, Any]:

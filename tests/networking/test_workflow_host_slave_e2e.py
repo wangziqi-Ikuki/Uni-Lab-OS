@@ -318,14 +318,14 @@ def test_ui_workflow_handle_roundtrip_through_host_and_slave(executable_host_sla
         "priority": "normal",
     }
 
-    submitted = _post_json(f"{base_url}/workflows", payload)
+    submitted = _post_json(f"{base_url}/scheduler/workflows", payload)
     assert submitted["workflow_id"] == workflow_id
     assert submitted["state"] == "running"
 
     terminal = _wait_for(
         lambda: (
             body
-            if (body := _http_json(f"{base_url}/workflows/{workflow_id}"))
+            if (body := _http_json(f"{base_url}/scheduler/workflows/{workflow_id}"))
             and body.get("state") in {"success", "failed"}
             else None
         ),

@@ -95,6 +95,7 @@ def test_shared_workflow_routes_replace_execution_shaped_workflow_alias(tmp_path
         include_execution_shaped_workflow_routes=False,
     )
     assert not any(route.path == "/api/v1/workflows" for route in router.routes)
+    assert any(route.path == "/api/v1/scheduler/workflows" for route in router.routes)
 
     client, store = _client(tmp_path)
     openapi = client.get("/openapi.json").json()
