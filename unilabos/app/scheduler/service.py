@@ -1023,18 +1023,6 @@ class EdgeScheduler:
                         job_id,
                     )
         self._fire_notifications(notifications)
-        # P0-1 取消闭环：通知执行后端/Host 真正终止在途 job（排队中/运行中/
-        # 等待异常决策/retry-fallback 三态都要能取消）。锁外调用，避免与
-        # backend worker 的完成回调互等；重复终态由 Host 侧幂等抑制。
-        canceler = getattr(self._dispatcher, "cancel_job", None)
-        if callable(canceler):
-            for job_id in removed:
-                try:
-                    canceler(job_id)
-                except Exception:  # noqa: BLE001 - 单个 job 取消失败不阻断其余
-                    logger.exception(
-                        "[EdgeScheduler] propagate cancel failed for job %s", job_id[:8]
-                    )
         return True
 
 

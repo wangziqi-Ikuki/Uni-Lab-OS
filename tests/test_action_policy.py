@@ -392,20 +392,16 @@ class FakeHostDecisionNode:
     replay_action_error_decision_resolution = (
         HostNode.replay_action_error_decision_resolution
     )
-    _request_goal_cancel = HostNode._request_goal_cancel
     cancel_job = HostNode.cancel_job
     get_pending_action_error_decisions = (
         HostNode.get_pending_action_error_decisions
     )
-    cancel_job = HostNode.cancel_job
-
     def __init__(self):
         import threading
 
         self.bridge = _DecisionBridge()
         self.bridges = [self.bridge]
         self._goals = {"job-1": object()}
-        self._canceled_jobs = set()
         self.cancelled_goals = []
         self._pending_action_error_decisions = {}
         self._resolved_action_error_decisions = {}
@@ -451,9 +447,9 @@ class FakeHostDecisionNode:
     def send_goal(self, *args, **kwargs):
         self.sent_goals.append((args, kwargs))
 
-    def cancel_goal(self, job_id):
+    def _request_goal_cancel(self, job_id, goal_handle):
+        assert goal_handle is self._goals[job_id]
         self.cancelled_goals.append(job_id)
-        return True
 
     def _finish_error_handled_job(
         self,
@@ -1286,7 +1282,8 @@ def test_suc_false_synthesizes_action_result_error():
 
     info = _coerce_device_error_info("run", False, "driver returned False")
     assert info["exception_type"] == "ActionResultError"
-    assert info["exception_mro"][:2] == ["ActionResultError", "Exception"]
+    # 与真实 ActionResultError(RuntimeError) 类谱系一致，策略可以按任一父类匹配。
+    assert info["exception_mro"][:2] == ["ActionResultError", "RuntimeError"]
     assert info["action_name"] == "run"
     assert "driver returned False" in info["error_message"]
 
