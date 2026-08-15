@@ -21,6 +21,7 @@ user_guide/best_practice.md
 user_guide/runtime_baseline.md
 user_guide/installation.md
 user_guide/launch.md
+user_guide/agent_lab.md
 user_guide/graph_files.md
 boot_examples/index.md
 ```

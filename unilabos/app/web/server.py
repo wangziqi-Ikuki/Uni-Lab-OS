@@ -31,6 +31,7 @@ install_http_tracing(app)
 pages = None
 workflow_routes_mounted = False
 resource_contract_routes_mounted = False
+agent_lab_routes_mounted = False
 
 # noinspection PyTypeChecker
 app.add_middleware(
@@ -79,7 +80,7 @@ def setup_server() -> FastAPI:
     Returns:
         FastAPI: 配置好的FastAPI应用实例
     """
-    global pages, resource_contract_routes_mounted, workflow_routes_mounted
+    global pages, agent_lab_routes_mounted, resource_contract_routes_mounted, workflow_routes_mounted
 
     # 创建页面路由
     if pages is None:
@@ -87,6 +88,17 @@ def setup_server() -> FastAPI:
 
     # 设置API路由
     setup_api_routes(app)
+
+    # Agent Lab 独立于 Scheduler 是否已初始化：读能力会明确报告 unavailable，
+    # 会话和审批日志仍可打开，真实副作用只在对应 Host 服务存在时执行。
+    if not agent_lab_routes_mounted:
+        try:
+            from unilabos.app.agent_lab.api import create_agent_lab_router
+
+            app.include_router(create_agent_lab_router())
+            agent_lab_routes_mounted = True
+        except Exception as e:  # noqa: BLE001 - Agent 不影响基础设备控制面
+            error(f"[Web] 挂载 Agent Lab 路由失败: {str(e)}")
 
     # 共享 Workflow Interface 必须先于 Edge-only scheduler adapter 挂载，
     # /workflows 表示定义，/workflow-tasks 表示运行。
