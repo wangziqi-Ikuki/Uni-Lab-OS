@@ -6,8 +6,14 @@ from pylabrobot.resources import Coordinate, Rotation
 from pylabrobot import serializer as plr_serializer
 
 from unilabos.resources.container import RegularContainer
-from unilabos.resources.extra_keys import EXTRA_TEMPLATE_NAME
+from unilabos.resources.resource_pose import (
+    ResourceDictPosition,
+    ResourceDictPositionObject,
+    ResourceDictPositionSize,
+)
 from unilabos.resources.resource_tracker import (
+    EXTRA_RESOURCE_CLASS,
+    EXTRA_RESOURCE_META_DATA,
     RESOURCE_ROOT_FIELDS,
     TRACKER_STATE_KEYS,
     ResourceDict,
@@ -38,15 +44,15 @@ def test_tracker_state_is_promoted_from_data_to_root():
             data={
                 "thing": "beaker_volume_tracker",
                 "max_volume": 100.0,
-                "liquids": [["water", 30.0]],
-                "liquid_history": [["water", 30.0]],
+                "liquids": [["water", 30.0, "ul"]],
+                "liquid_history": [["water", 30.0, "ul"]],
                 "unknown_counter": 0,
             }
         )
     )
 
-    assert resource.liquids == [["water", 30.0]]
-    assert resource.liquid_history == [["water", 30.0]]
+    assert resource.liquids == [("water", 30.0, "ul")]
+    assert resource.liquid_history == [("water", 30.0, "ul")]
     assert resource.unknown_counter == 0
     assert resource.data == {"thing": "beaker_volume_tracker", "max_volume": 100.0}
     assert set(TRACKER_STATE_KEYS) <= set(RESOURCE_ROOT_FIELDS)
@@ -57,8 +63,8 @@ def test_root_tracker_state_wins_and_roundtrips_to_plr_shape():
         _resource_payload(
             data={
                 "max_volume": 100.0,
-                "liquids": [["stale", 1.0]],
-                "liquid_history": [["stale", 1.0]],
+                "liquids": [["stale", 1.0, "ul"]],
+                "liquid_history": [["stale", 1.0, "ul"]],
                 "unknown_counter": 9,
             },
             liquids=[],
@@ -104,18 +110,41 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     container.tracker.add_liquid("water", 50.0)
     container.tracker.add_liquid(None, 10.0)
     container.tracker.remove_liquid(20.0)
-    container.unilabos_extra = {EXTRA_TEMPLATE_NAME: "BeakerTemplate"}
+    container.unilabos_uuid = str(uuid4())
+    container.unilabos_extra = {
+        EXTRA_RESOURCE_CLASS: "BeakerTemplate",
+        EXTRA_RESOURCE_META_DATA: {"vendor": {"lot": "A-1"}},
+    }
 
     tree = ResourceTreeSet.from_plr_resources([container], known_newly_created=True)
     root = tree.root_nodes[0].res_content
     original_state = container.serialize_state()
 
-    assert root.liquids == original_state["liquids"]
-    assert root.liquid_history == original_state["liquid_history"]
+    expected_liquids = [
+        (item[0], item[1], item[2] if len(item) >= 3 else "ul")
+        for item in original_state["liquids"]
+    ]
+    expected_history = [
+        (item[0], item[1], item[2] if len(item) >= 3 else "ul")
+        for item in original_state["liquid_history"]
+    ]
+    assert root.liquids == expected_liquids
+    assert root.liquid_history == expected_history
     assert root.unknown_counter == original_state["unknown_counter"]
     assert all(state_key not in root.data for state_key in TRACKER_STATE_KEYS)
     assert root.template_name == "BeakerTemplate"
-    assert EXTRA_TEMPLATE_NAME not in root.extra
+    assert EXTRA_RESOURCE_CLASS not in root.extra
+    assert root.meta_data == {"vendor": {"lot": "A-1"}}
+    assert EXTRA_RESOURCE_META_DATA not in root.extra
+
+    # 静态 pose 与动态 position 可不同；PLR location 只跟随动态 position，
+    # 静态几何通过 UniLabOS sidecar 无损往返。
+    root.position = ResourceDictPositionObject(x=40, y=50, z=60)
+    root.pose = ResourceDictPosition(
+        position=ResourceDictPositionObject(x=1, y=2, z=3),
+        position3d=ResourceDictPositionObject(x=10, y=20, z=30),
+        size=ResourceDictPositionSize(width=10, height=10, depth=20),
+    )
 
     monkeypatch.setattr("unilabos.resources.resource_tracker.register", lambda: None)
     original_deserialize = plr_serializer.deserialize
@@ -130,4 +159,52 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     monkeypatch.setattr(plr_serializer, "deserialize", deserialize_geometry_without_backend_scan)
     restored = tree.to_plr_resources(skip_devices=False)[0]
     assert restored.serialize_state() == original_state
-    assert restored.unilabos_extra[EXTRA_TEMPLATE_NAME] == "BeakerTemplate"
+    assert restored.unilabos_extra[EXTRA_RESOURCE_CLASS] == "BeakerTemplate"
+    assert restored.unilabos_extra[EXTRA_RESOURCE_META_DATA] == {
+        "vendor": {"lot": "A-1"}
+    }
+    assert restored.location == Coordinate(40, 50, 60)
+
+    roundtripped = ResourceTreeSet.from_plr_resources(
+        [restored], known_newly_created=True
+    ).root_nodes[0].res_content
+    assert roundtripped.position.model_dump() == {"x": 40.0, "y": 50.0, "z": 60.0}
+    assert roundtripped.pose.position.model_dump() == {"x": 1.0, "y": 2.0, "z": 3.0}
+    assert roundtripped.pose.position3d.model_dump() == {"x": 10.0, "y": 20.0, "z": 30.0}
+    assert roundtripped.meta_data == {"vendor": {"lot": "A-1"}}
+
+
+def test_plr_resource_without_location_preserves_unknown_position(monkeypatch):
+    container = RegularContainer(
+        name="unlocated_beaker",
+        size_x=10,
+        size_y=10,
+        size_z=20,
+        max_volume=100.0,
+    )
+    container.unilabos_uuid = str(uuid4())
+    container.unilabos_extra = {EXTRA_RESOURCE_CLASS: "BeakerTemplate"}
+    assert container.location is None
+
+    tree = ResourceTreeSet.from_plr_resources([container], known_newly_created=True)
+    assert tree.root_nodes[0].res_content.position is None
+    assert tree.root_nodes[0].get_plr_nested_dict()["position"] is None
+
+    monkeypatch.setattr("unilabos.resources.resource_tracker.register", lambda: None)
+    original_deserialize = plr_serializer.deserialize
+
+    def deserialize_geometry_without_backend_scan(value, allow_marshal=False):
+        if isinstance(value, dict) and value.get("type") == "Coordinate":
+            return Coordinate(value["x"], value["y"], value["z"])
+        if isinstance(value, dict) and value.get("type") == "Rotation":
+            return Rotation(value["x"], value["y"], value["z"])
+        return original_deserialize(value, allow_marshal=allow_marshal)
+
+    monkeypatch.setattr(plr_serializer, "deserialize", deserialize_geometry_without_backend_scan)
+    restored = tree.to_plr_resources(skip_devices=False)[0]
+    assert restored.location is None
+
+    roundtripped = ResourceTreeSet.from_plr_resources(
+        [restored], known_newly_created=True
+    ).root_nodes[0].res_content
+    assert roundtripped.position is None

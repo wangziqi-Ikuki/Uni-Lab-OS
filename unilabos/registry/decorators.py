@@ -48,11 +48,14 @@ Usage:
 from enum import Enum
 from functools import wraps
 import re
-from typing import Any, Callable, Dict, List, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from unilabos.resources.site_definition import normalize_available_sites
+from unilabos.resources.site_definition import (
+    SiteDefinitionInput,
+    normalize_available_sites,
+)
 
 F = TypeVar("F", bound=Callable[..., Any])
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
@@ -257,7 +260,7 @@ def device(
     icon: str = "",
     version: str = "1.0.0",
     handles: Optional[List[_DeviceHandleBase]] = None,
-    available_sites: Optional[List[Dict[str, Any]]] = None,
+    available_sites: Optional[Sequence[SiteDefinitionInput]] = None,
     model: Optional[Dict[str, Any]] = None,
     device_type: str = "python",
     supported_backends: Optional[List[str]] = None,

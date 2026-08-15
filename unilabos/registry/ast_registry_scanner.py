@@ -367,7 +367,7 @@ def _parse_file(
 
     # Build import map from the file (includes same-file class defs)
     import_map = _collect_imports(tree, module_path)
-    literal_constants = _collect_literal_constants(tree)
+    literal_constants = _collect_literal_constants(tree, import_map)
 
     devices: List[dict] = []
     resources: List[dict] = []
@@ -474,8 +474,34 @@ def _parse_file(
     return devices, resources
 
 
-def _collect_literal_constants(tree: ast.Module) -> Dict[str, Any]:
-    """收集模块根级的安全字面量常量，不执行任何用户代码。"""
+_STATIC_MODEL_CALLS = frozenset(
+    {"unilabos.resources.site_definition:SiteDefinition"}
+)
+
+
+def _decode_static_model_calls(value: Any) -> Any:
+    """将受支持的 Pydantic 构造表达式还原成纯字典，不执行用户代码。"""
+
+    if isinstance(value, list):
+        return [_decode_static_model_calls(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+
+    call_name = value.get("_call")
+    if call_name is not None and call_name not in _STATIC_MODEL_CALLS:
+        raise ValueError(f"不支持的静态模型构造: {call_name}")
+    return {
+        key: _decode_static_model_calls(item)
+        for key, item in value.items()
+        if key != "_call"
+    }
+
+
+def _collect_literal_constants(
+    tree: ast.Module,
+    import_map: Dict[str, str],
+) -> Dict[str, Any]:
+    """收集模块根级的安全字面量或受支持模型常量，不执行用户代码。"""
 
     result: Dict[str, Any] = {}
     for statement in tree.body:
@@ -493,7 +519,12 @@ def _collect_literal_constants(tree: ast.Module) -> Dict[str, Any]:
         try:
             result[target.id] = ast.literal_eval(value)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-            continue
+            try:
+                result[target.id] = _decode_static_model_calls(
+                    _ast_node_to_value(value, import_map)
+                )
+            except (TypeError, ValueError):
+                continue
     return result
 
 

@@ -10,26 +10,19 @@ import networkx as nx
 from pylabrobot.resources import ResourceHolder
 from unilabos_msgs.msg import Resource
 
-from unilabos.config.config import (
-    BasicConfig,
-    DEFAULT_HOST_NODE_NAME,
-    HOST_NODE_REGISTRY_NAME,
-)
-from unilabos.resources.bioyond.state import get_bioyond_state
+from unilabos.config.config import BasicConfig
 from unilabos.resources.container import RegularContainer
-from unilabos.resources.extra_keys import EXTRA_TEMPLATE_NAME, EXTRA_UPDATE_RESOURCE_SITE
 from unilabos.resources.itemized_carrier import ItemizedCarrier, BottleCarrier
+from unilabos.resources.resource_pose import ResourceDictPosition
 from unilabos.resources.resource_state import (
     load_all_state_with_unilabos,
     serialize_all_state_with_unilabos,
 )
-from unilabos.resources.state_keys import (
-    STATE_BIOYOND_MATERIAL_ID,
-    STATE_BIOYOND_MATERIAL_NAME,
-    STATE_BIOYOND_MATERIAL_TYPE,
-)
 from unilabos.ros.msgs.message_converter import convert_to_ros_msg
 from unilabos.resources.resource_tracker import (
+    EXTRA_RESOURCE_CLASS,
+    EXTRA_RESOURCE_META_DATA,
+    EXTRA_RESOURCE_POSE,
     RESOURCE_ROOT_FIELDS,
     TRACKER_STATE_KEYS,
     ResourceDictInstance,
@@ -70,10 +63,17 @@ def canonicalize_nodes_data(
     print_status(f"{len(nodes)} Resources loaded", "info")
 
     # 第一步：基本预处理（处理graphml的label字段）
-    outer_host_node_ids: List[int] = []
+    outer_host_node_id = None
     selector_to_uuids: Dict[str, set[str]] = {}
     for node in nodes:
-        node.setdefault("uuid", str(uuid.uuid4()))
+        if not node.get("uuid"):
+            transport_uuid = (node.get("data") or {}).get("unilabos_uuid")
+            if not transport_uuid:
+                raise ValueError(
+                    f"资源 {node.get('id', node.get('name'))} 缺少 UUID；"
+                    "-g strict import 必须携带资源/Site UUID"
+                )
+            node["uuid"] = str(transport_uuid)
         for selector in (node.get("name"), node.get("id"), node.get("label")):
             if selector:
                 selector_to_uuids.setdefault(str(selector), set()).add(str(node["uuid"]))
@@ -83,27 +83,12 @@ def canonicalize_nodes_data(
         if len(uuids) == 1
     }
 
-
     for idx, node in enumerate(nodes):
         if node.get("label") is not None:
             node_id = node.pop("label")
             node["id"] = node["name"] = node_id
-        # HostNode 的实例 id 可配置；class 是稳定的设备类型。保留默认 id
-        # 判断是为了兼容缺失 class 的旧 graph 快照。
-        host_runtime_ids = {
-            DEFAULT_HOST_NODE_NAME,
-            BasicConfig.host_node_name,
-        }
-        node_class = node.get("class")
-        if node_class == HOST_NODE_REGISTRY_NAME or (
-            node["id"] in host_runtime_ids and not node_class
-        ):
-            outer_host_node_ids.append(idx)
-        elif node["id"] in host_runtime_ids:
-            raise ValueError(
-                f"Device/resource id '{node['id']}' conflicts with the HostNode "
-                f"runtime name but has class '{node_class}'"
-            )
+        if node["id"] == "host_node":
+            outer_host_node_id = idx
         if not isinstance(node.get("config"), dict):
             node["config"] = {}
         if not node.get("type"):
@@ -112,27 +97,38 @@ def canonicalize_nodes_data(
         if node.get("name", None) is None:
             node["name"] = node.get("id")
             print_status(f"Warning: Node {node.get('id', 'unknown')} missing 'name', defaulting to {node['name']}", "warning")
-        if not isinstance(node.get("position"), dict):
-            node["pose"] = {"position": {}}
+        if "position" not in node:
+            dynamic_position = {}
             x = node.pop("x", None)
             if x is not None:
-                node["pose"]["position"]["x"] = x
+                dynamic_position["x"] = x
             y = node.pop("y", None)
             if y is not None:
-                node["pose"]["position"]["y"] = y
+                dynamic_position["y"] = y
             z = node.pop("z", None)
             if z is not None:
-                node["pose"]["position"]["z"] = z
+                dynamic_position["z"] = z
+            node["position"] = dynamic_position or None
+        elif node["position"] is None:
+            conflicting_axes = [axis for axis in ("x", "y", "z") if node.get(axis) is not None]
+            if conflicting_axes:
+                raise ValueError(
+                    f"资源 {node.get('id', node.get('name'))} 的 position=null "
+                    f"与旧坐标字段 {conflicting_axes} 冲突"
+                )
+        elif not isinstance(node["position"], dict):
+            raise ValueError(
+                f"资源 {node.get('id', node.get('name'))} 的 position 必须是 xyz 对象或 null"
+            )
         if "sample_id" in node:
             sample_id = node.pop("sample_id")
             if sample_id:
                 logger.error(f"{node}的sample_id参数已弃用，sample_id: {sample_id}")
         for k in list(node.keys()):
-            # 根键白名单从 ResourceDict 派生（新增根字段自动生效），position/children 是老形态输入键
             if k not in RESOURCE_ROOT_FIELDS and k not in ("position", "children"):
                 v = node.pop(k)
                 node["config"][k] = v
-    for outer_host_node_id in reversed(outer_host_node_ids):
+    if outer_host_node_id is not None:
         nodes.pop(outer_host_node_id)
     # 第二步：处理parent_relation
     id2idx = {node["id"]: idx for idx, node in enumerate(nodes)}
@@ -639,7 +635,13 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
     material_name_by_uuid: Dict[str, str] = {}
 
     def prepare_identity(node: dict) -> None:
-        node.setdefault("uuid", str(uuid.uuid4()))
+        if not node.get("uuid"):
+            transport_uuid = (node.get("data") or {}).get("unilabos_uuid")
+            if not transport_uuid:
+                raise ValueError(
+                    f"资源 {node.get('id', node.get('name'))} 缺少微后端分配的 UUID"
+                )
+            node["uuid"] = str(transport_uuid)
         material_name_by_uuid[str(node["uuid"])] = str(node.get("name") or node.get("id") or node["uuid"])
         for selector in (node.get("name"), node.get("id")):
             if selector:
@@ -656,8 +658,6 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
         if len(uuids) == 1
     }
 
-    from pylabrobot.utils.object_parsing import find_subclass
-
     def tracker_state(resource_dict: dict) -> dict:
         """兼容根字段新形态和 data 内旧形态，组装 PLR state。"""
 
@@ -671,10 +671,13 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
     all_sites: Dict[str, List[Dict[str, Any]]] = {}
     all_templates: Dict[str, str] = {}
     all_uuids: Dict[str, str] = {}
+    all_extras: Dict[str, Dict[str, Any]] = {}
 
     def resource_ulab_to_plr_inner(resource: dict):
         all_states[resource["name"]] = tracker_state(resource)
         config = dict(resource.get("config") or {})
+        missing = object()
+        config_meta_data = config.pop("meta_data", missing)
         root_sites = resource.get("sites")
         if root_sites is None:
             root_sites = config.get("sites")
@@ -686,7 +689,7 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
             raise ValueError(f"资源 {resource['name']} 的 extra 必须是对象")
         template_name = str(
             resource.get("template_name")
-            or resource_extra.get(EXTRA_TEMPLATE_NAME)
+            or resource_extra.get(EXTRA_RESOURCE_CLASS)
             or config_template_name
             or (config_model if isinstance(config_model, str) else None)
             or config.get("type")
@@ -695,15 +698,43 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
         )
         all_templates[resource["name"]] = template_name
         all_uuids[resource["name"]] = str(resource["uuid"])
+        plr_extra = copy.deepcopy(resource_extra)
+        sidecar_meta_data = plr_extra.pop(EXTRA_RESOURCE_META_DATA, missing)
+        root_meta_data = resource.get("meta_data")
+        if "meta_data" not in resource:
+            root_meta_data = {}
+            if config_meta_data is not missing:
+                root_meta_data = config_meta_data
+            if sidecar_meta_data is not missing:
+                root_meta_data = sidecar_meta_data
+        if not isinstance(root_meta_data, dict):
+            raise ValueError(f"资源 {resource['name']} 的 meta_data 必须是对象")
+        if sidecar_meta_data is not missing:
+            if not isinstance(sidecar_meta_data, dict):
+                raise ValueError(
+                    f"资源 {resource['name']} 的 extra.{EXTRA_RESOURCE_META_DATA} 必须是对象"
+                )
+            if sidecar_meta_data != root_meta_data:
+                raise ValueError(
+                    f"资源 {resource['name']} 的根字段 meta_data 与 "
+                    f"extra.{EXTRA_RESOURCE_META_DATA} 冲突"
+                )
+        if config_meta_data is not missing:
+            if not isinstance(config_meta_data, dict):
+                raise ValueError(f"资源 {resource['name']} 的 config.meta_data 必须是对象")
+            if config_meta_data != root_meta_data:
+                raise ValueError(
+                    f"资源 {resource['name']} 的根字段 meta_data 与 config.meta_data 冲突"
+                )
+        plr_extra[EXTRA_RESOURCE_META_DATA] = copy.deepcopy(root_meta_data)
+        plr_extra[EXTRA_RESOURCE_POSE] = ResourceDictPosition.model_validate(
+            resource.get("pose") or {}
+        ).model_dump()
+        all_extras[resource["name"]] = plr_extra
         if root_sites is not None:
             normalized_sites = []
             for ordinal, raw_site in enumerate(root_sites):
                 site = copy.deepcopy(raw_site)
-                site.setdefault("uuid", str(uuid.uuid4()))
-                site.setdefault("index", ordinal)
-                site.setdefault("label", str(site["index"]))
-                site.setdefault("material_uuid", str(resource["uuid"]))
-                site.setdefault("template_name", template_name)
                 normalized_sites.append(
                     ResourceSite.model_validate(
                         site,
@@ -712,13 +743,20 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
                 )
             all_sites[resource["name"]] = normalized_sites
             root_sites = normalized_sites
+        dynamic_position = resource.get("position")
+        if dynamic_position is not None and not isinstance(dynamic_position, dict):
+            raise ValueError(f"资源 {resource['name']} 的 position 必须是 xyz 对象或 null")
         d = {
             "name": resource["name"],
             "type": config.get("type", resource["type"]),
             "size_x": config.get("size_x", 0),
             "size_y": config.get("size_y", 0),
             "size_z": config.get("size_z", 0),
-            "location": {**resource["position"], "type": "Coordinate"},
+            "location": (
+                {**dynamic_position, "type": "Coordinate"}
+                if dynamic_position is not None
+                else None
+            ),
             "rotation": {"x": 0, "y": 0, "z": 0, "type": "Rotation"},  # Resource如果没有rotation，是plr版本太低
             "category": resource["type"],
             "model": config.get("model", None),  # resource中deck没有model
@@ -746,6 +784,8 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
 
     d = resource_ulab_to_plr_inner(resource)
     """无法通过Resource进行反序列化，例如TipSpot必须内部序列化好，直接用TipSpot序列化会多参数，导致出错"""
+    from pylabrobot.utils.object_parsing import find_subclass
+
     sub_cls = find_subclass(d["type"], ResourcePLR)
     spect = inspect.signature(sub_cls)
     if "category" not in spect.parameters:
@@ -753,8 +793,12 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
     resource_plr = sub_cls.deserialize(d, allow_marshal=True)
     load_all_state_with_unilabos(resource_plr, all_states)
     def restore_resource_identity(current: "ResourcePLR") -> None:
+        current.unilabos_extra = copy.deepcopy(all_extras.get(current.name, {}))
         set_plr_template_name(current, all_templates.get(current.name, current.__class__.__name__))
-        current.unilabos_uuid = all_uuids.get(current.name, str(uuid.uuid4()))
+        current_uuid = all_uuids.get(current.name)
+        if not current_uuid:
+            raise ValueError(f"资源 {current.name} 缺少微后端分配的 UUID")
+        current.unilabos_uuid = current_uuid
         for child in current.children:
             restore_resource_identity(child)
 
@@ -794,11 +838,37 @@ def resource_plr_to_ulab(resource_plr: "ResourcePLR", parent_name: str = None, w
         child=True,
     ) -> dict:
         site_defs = extract_plr_sites(plr_node, d)
+        plr_extra = copy.deepcopy(getattr(plr_node, "unilabos_extra", {}) or {})
+        resource_meta_data = plr_extra.pop(EXTRA_RESOURCE_META_DATA, {})
+        if not isinstance(resource_meta_data, dict):
+            raise ValueError(
+                f"资源 {d['name']} 的 unilabos_extra.{EXTRA_RESOURCE_META_DATA} 必须是对象"
+            )
+        static_pose = plr_extra.pop(EXTRA_RESOURCE_POSE, None)
         state = copy.deepcopy(all_states[d["name"]])
         tracker_roots = {}
         for state_key in TRACKER_STATE_KEYS:
             if state_key in state:
                 tracker_roots[state_key] = state.pop(state_key)
+        dynamic_position = (
+            {"x": d["location"]["x"], "y": d["location"]["y"], "z": d["location"]["z"]}
+            if d["location"] is not None
+            else None
+        )
+        if static_pose is None:
+            static_pose = {
+                "size": {"width": d["size_x"], "height": d["size_y"], "depth": d["size_z"]},
+                "rotation": {
+                    "x": d["rotation"]["x"],
+                    "y": d["rotation"]["y"],
+                    "z": d["rotation"]["z"],
+                },
+                "layout": d.get("layout", "x-y"),
+                "cross_section_type": d.get("cross_section_type", "rectangle"),
+            }
+            if dynamic_position is not None:
+                static_pose["position"] = dynamic_position
+                static_pose["position3d"] = dynamic_position
         r = {
             "id": d["name"],
             "uuid": getattr(plr_node, "unilabos_uuid", ""),
@@ -816,17 +886,15 @@ def resource_plr_to_ulab(resource_plr: "ResourcePLR", parent_name: str = None, w
             "type": replace_plr_type_to_ulab(d.get("category")),  # FIXME plr自带的type是python class name
             "class": d.get("class", ""),
             "template_name": get_plr_template_name(plr_node, d),
-            "position": (
-                {"x": d["location"]["x"], "y": d["location"]["y"], "z": d["location"]["z"]}
-                if d["location"]
-                else {"x": 0, "y": 0, "z": 0}
-            ),
+            "position": dynamic_position,
+            "pose": static_pose,
             "config": {
                 k: v
                 for k, v in d.items()
                 if k not in ["name", "children", "parent_name", "location", "sites", "template_name"]
             },
             "data": state,
+            "meta_data": resource_meta_data,
             "sites": [site.model_dump() for site in site_defs] if site_defs is not None else None,
             **tracker_roots,
         }
@@ -853,23 +921,18 @@ def resource_bioyond_to_plr(bioyond_materials: list[dict], type_mapping: Dict[st
     """
     plr_materials = []
 
-    # 统一为 {显示名称: (model, UUID)}，同时兼容历史的正向和反向配置。
-    from unilabos.registry.registry import lab_registry
-
-    known_models = set(lab_registry.resource_type_registry)
+    # 创建反向映射: {显示名称: (model, UUID)} -> 用于从 Bioyond typeName 查找 model
+    # 如果 type_mapping 的 key 已经是显示名称,则直接使用;否则创建反向映射
     reverse_type_mapping = {}
     for key, value in type_mapping.items():
-        if not isinstance(value, (tuple, list)) or not value:
-            continue
-        first_value = value[0]
-        if not isinstance(first_value, str) or not first_value:
-            continue
-        resource_uuid = value[1] if len(value) >= 2 else ""
-        if key in known_models and first_value not in known_models:
-            display_name, model = first_value, key
-        else:
-            display_name, model = key, first_value
-        reverse_type_mapping.setdefault(display_name, (model, resource_uuid))
+        # value 可能是 tuple 或 list: (显示名称, UUID) 或 [显示名称, UUID]
+        display_name = value[0] if isinstance(value, (tuple, list)) and len(value) >= 1 else None
+        if display_name:
+            # 反向映射: {显示名称: (原始key作为model, UUID)}
+            resource_uuid = value[1] if len(value) >= 2 else ""
+            # 如果已存在该显示名称,跳过(保留第一个遇到的映射)
+            if display_name not in reverse_type_mapping:
+                reverse_type_mapping[display_name] = (key, resource_uuid)
 
     logger.debug(f"[反向映射表] 共 {len(reverse_type_mapping)} 个条目: {list(reverse_type_mapping.keys())}")
 
@@ -880,7 +943,7 @@ def resource_bioyond_to_plr(bioyond_materials: list[dict], type_mapping: Dict[st
     for material in bioyond_materials:
         # 从反向映射中查找: typeName(显示名称) -> (model, UUID)
         type_info = reverse_type_mapping.get(material.get("typeName"))
-        className = type_info[0] if type_info else "container"
+        className = type_info[0] if type_info else "RegularContainer"
 
         # 为同名物料添加唯一后缀
         base_name = material["name"]
@@ -912,15 +975,12 @@ def resource_bioyond_to_plr(bioyond_materials: list[dict], type_mapping: Dict[st
         plr_material.code = material.get("code", "") and material.get("barCode", "") or ""
         plr_material.unilabos_uuid = str(uuid.uuid4())
 
-        # Bioyond 外部物料身份属于持久化 state，最终写入 ResourceDict.data。
-        bioyond_state = get_bioyond_state(plr_material)
-        bioyond_state.update(
-            {
-                STATE_BIOYOND_MATERIAL_ID: material.get("id"),
-                STATE_BIOYOND_MATERIAL_NAME: material.get("name"),
-                STATE_BIOYOND_MATERIAL_TYPE: material.get("typeName"),
-            }
-        )
+        # ⭐ 保存 Bioyond 原始信息到 unilabos_extra（用于出库时查询）
+        plr_material.unilabos_extra = {
+            "material_bioyond_id": material.get("id"),           # Bioyond 物料 UUID
+            "material_bioyond_name": material.get("name"),       # Bioyond 原始名称（如 "MDA"）
+            "material_bioyond_type": material.get("typeName"),   # Bioyond 物料类型名称
+        }
 
         logger.debug(f"[转换物料] {material['name']} (ID:{material['id']}) → {unique_name} (类型:{className})")
 
@@ -1034,7 +1094,6 @@ def resource_bioyond_to_plr(bioyond_materials: list[dict], type_mapping: Dict[st
                         wh_name = "站内Tip盒堆栈(右)"
                     elif y_val in [2, 3]:
                         wh_name = "站内Tip盒堆栈(左)"
-                        y = y - 1  # 调整列号，因为左侧仓库对应的 Bioyond y=2 实际上是它的第1列
 
                 if hasattr(deck, "warehouses") and wh_name in deck.warehouses:
                     warehouse = deck.warehouses[wh_name]
@@ -1048,6 +1107,9 @@ def resource_bioyond_to_plr(bioyond_materials: list[dict], type_mapping: Dict[st
                     # 如果是右侧堆栈，需要调整列号 (5→1, 6→2, 7→3, 8→4)
                     if wh_name == "堆栈1右":
                         y = y - 4  # 将5-8映射到1-4
+                    elif wh_name == "站内Tip盒堆栈(左)":
+                        # 左侧仓库把 Bioyond y=2/3 映射成局部列 1/2。
+                        y = y - 1
 
                     # 特殊处理竖向warehouse（站内试剂存放堆栈、测量小瓶仓库）
                     # 这些warehouse使用 vertical-col-major 布局
@@ -1307,7 +1369,7 @@ def resource_plr_to_bioyond(plr_resources: list[ResourcePLR], type_mapping: dict
         # ⭐ 处理 locations 信息
         # 优先级: update_resource_site (位置更新请求) > 当前 parent 位置
         extra_info = getattr(resource, "unilabos_extra", {})
-        update_site = extra_info.get(EXTRA_UPDATE_RESOURCE_SITE)
+        update_site = extra_info.get("update_resource_site")
 
         if update_site:
             # 情况1: 有明确的位置更新请求 (如从 A02 移动到 A03)
