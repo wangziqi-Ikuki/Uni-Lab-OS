@@ -376,6 +376,15 @@ def test_canonical_site_rejects_unknown_or_conflicting_fields():
     assert resource.pose.position.model_dump() == {"x": 9.0, "y": 8.0, "z": 7.0}
 
 
+def test_dynamic_position_can_be_unknown_without_zero_default():
+    resource = ResourceDict.model_validate(_resource_payload(position=None))
+
+    assert resource.position is None
+    dumped = resource.model_dump(by_alias=True)
+    assert dumped["position"] is None
+    assert ResourceDict.model_validate(dumped).position is None
+
+
 def test_legacy_full_position_shape_migrates_to_pose_and_dynamic_xyz():
     resource = ResourceDict.model_validate(
         _resource_payload(
@@ -927,6 +936,14 @@ def test_graphio_keeps_protocol_fields_at_resource_root():
     assert transported["uuid"] == transport_uuid
     assert "unilabos_uuid" not in transported["data"]
 
+    unknown_position = _resource_payload(position=None)
+    unknown_tree = graphio.canonicalize_nodes_data([unknown_position])
+    assert unknown_tree.dump()[0][0]["position"] is None
+
+    conflicting_position = _resource_payload(position=None, x=1)
+    with pytest.raises(ValueError, match="position=null.*冲突"):
+        graphio.canonicalize_nodes_data([conflicting_position])
+
 
 def test_ros_resource_config_transport_normalizes_root_site_fields():
     message_converter = pytest.importorskip(
@@ -993,3 +1010,25 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
     assert "pose" not in restored.config
     assert restored.position.model_dump() == {"x": 40.0, "y": 50.0, "z": 60.0}
     assert restored.pose.position.model_dump() == {"x": 1.0, "y": 2.0, "z": 3.0}
+
+    unknown_config = message_converter.obtain_config_with_root_fields(
+        {"config": {}, "position": None}
+    )
+    assert unknown_config[message_converter.ROS_CONFIG_POSITION_UNKNOWN] is True
+
+    ros_resource = message_converter.convert_to_ros_msg(
+        message_converter.Resource,
+        {
+            "id": "unknown-position",
+            "uuid": owner_uuid,
+            "name": "unknown-position",
+            "type": "carrier",
+            "class": "",
+            "position": None,
+            "config": {},
+            "data": {},
+        },
+    )
+    restored_transport = message_converter.convert_from_ros_msg(ros_resource)
+    assert restored_transport["position"] is None
+    assert message_converter.ROS_CONFIG_POSITION_UNKNOWN not in restored_transport["config"]

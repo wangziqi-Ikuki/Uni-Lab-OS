@@ -162,3 +162,39 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     assert roundtripped.position.model_dump() == {"x": 40.0, "y": 50.0, "z": 60.0}
     assert roundtripped.pose.position.model_dump() == {"x": 1.0, "y": 2.0, "z": 3.0}
     assert roundtripped.pose.position3d.model_dump() == {"x": 10.0, "y": 20.0, "z": 30.0}
+
+
+def test_plr_resource_without_location_preserves_unknown_position(monkeypatch):
+    container = RegularContainer(
+        name="unlocated_beaker",
+        size_x=10,
+        size_y=10,
+        size_z=20,
+        max_volume=100.0,
+    )
+    container.unilabos_uuid = str(uuid4())
+    container.unilabos_extra = {EXTRA_RESOURCE_CLASS: "BeakerTemplate"}
+    assert container.location is None
+
+    tree = ResourceTreeSet.from_plr_resources([container], known_newly_created=True)
+    assert tree.root_nodes[0].res_content.position is None
+    assert tree.root_nodes[0].get_plr_nested_dict()["position"] is None
+
+    monkeypatch.setattr("unilabos.resources.resource_tracker.register", lambda: None)
+    original_deserialize = plr_serializer.deserialize
+
+    def deserialize_geometry_without_backend_scan(value, allow_marshal=False):
+        if isinstance(value, dict) and value.get("type") == "Coordinate":
+            return Coordinate(value["x"], value["y"], value["z"])
+        if isinstance(value, dict) and value.get("type") == "Rotation":
+            return Rotation(value["x"], value["y"], value["z"])
+        return original_deserialize(value, allow_marshal=allow_marshal)
+
+    monkeypatch.setattr(plr_serializer, "deserialize", deserialize_geometry_without_backend_scan)
+    restored = tree.to_plr_resources(skip_devices=False)[0]
+    assert restored.location is None
+
+    roundtripped = ResourceTreeSet.from_plr_resources(
+        [restored], known_newly_created=True
+    ).root_nodes[0].res_content
+    assert roundtripped.position is None

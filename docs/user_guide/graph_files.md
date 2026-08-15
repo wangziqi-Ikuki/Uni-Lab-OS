@@ -817,7 +817,7 @@ class ResourceDict(BaseModel):
     parent_uuid: Optional[str]       # 父资源UUID
 
     # === 位置和姿态 ===
-    position: ResourceDictPositionObject  # 动态当前位置 xyz（可频繁更新）
+    position: Optional[ResourceDictPositionObject]  # 动态当前位置 xyz；未知时为 null
     pose: ResourceDictPosition       # 静态几何与 2D/3D 布局
 
     # === 配置和数据 ===
@@ -838,6 +838,9 @@ class ResourceDict(BaseModel):
 运行时当前位置，移动资源时可以频繁更新；`pose` 保存尺寸、缩放、旋转及前端
 2D/3D 布局等低频静态信息。设备关节数组等非笛卡尔状态仍应放在设备状态字段，
 不要塞入仅有 `x/y/z` 的根级 `position`。
+
+资源脱离父节点后若实验室根坐标暂时未知，`position` 必须保持 `null`；Adapter
+不得沿用旧的 parent-local 坐标，也不得自动补成 `{x: 0, y: 0, z: 0}`。
 
 ```python
 class ResourceDictPosition(BaseModel):

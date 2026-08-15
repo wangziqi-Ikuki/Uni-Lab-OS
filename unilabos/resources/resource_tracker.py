@@ -334,7 +334,7 @@ class ResourceDictType(TypedDict):
     barcode_symbology: str
     template_name: str
     resource_template_uuid: str
-    position: ResourceDictPositionObjectType
+    position: Optional[ResourceDictPositionObjectType]
     sites: Optional[List[ResourceSiteType]]
     sites_initialized: bool
     liquids: Optional[List[Tuple[str, float, str]]]
@@ -384,9 +384,9 @@ class ResourceDict(BaseModel):
     )
     # 运行时当前位置（例如 PLR location/ROS Resource.pose.position）。它可能频繁变化，
     # 不得回写或覆盖静态 pose.position/pose.position3d。
-    position: ResourceDictPositionObject = Field(
+    position: Optional[ResourceDictPositionObject] = Field(
         description="Dynamic current resource position",
-        default_factory=ResourceDictPositionObject,
+        default=None,
     )
     sites: Optional[List[ResourceSite]] = Field(description="Carrier site definitions / 载架位点", default=None)
     sites_initialized: bool = Field(
@@ -573,7 +573,7 @@ class ResourceDict(BaseModel):
         elif isinstance(raw_position, ResourceDictPositionObject):
             root_position = raw_position.model_dump()
         elif raw_position is None:
-            root_position = {}
+            root_position = None
         else:
             raise ValueError("根字段 position 必须是对象")
         content["position"] = root_position
@@ -1313,7 +1313,11 @@ class ResourceDictInstance(object):
         res_dict = self.res_content.model_dump(by_alias=True)
         res_dict["children"] = {child.res_content.id: child.get_plr_nested_dict() for child in self.children}
         res_dict["parent"] = self.res_content.parent_instance_name
-        res_dict["position"] = self.res_content.position.model_dump()
+        res_dict["position"] = (
+            self.res_content.position.model_dump()
+            if self.res_content.position is not None
+            else None
+        )
         res_dict["extra"] = copy.deepcopy(res_dict.get("extra") or {})
         res_dict["extra"][EXTRA_RESOURCE_POSE] = self.res_content.pose.model_dump()
         del res_dict["pose"]
@@ -1596,16 +1600,14 @@ class ResourceTreeSet(object):
 
             raw_pos = (
                 {"x": d["location"]["x"], "y": d["location"]["y"], "z": d["location"]["z"]}
-                if d["location"]
-                else {"x": 0, "y": 0, "z": 0}
+                if d["location"] is not None
+                else None
             )
             if static_pose is None:
                 static_pose = {
                     "size": {"width": d["size_x"], "height": d["size_y"], "depth": d["size_z"]},
                     "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
                     "layout": d.get("layout", "x-y"),
-                    "position": raw_pos,
-                    "position3d": raw_pos,
                     # PLR serializer 会额外输出 ``type=Rotation``；它是传输标签，
                     # 不属于规范静态几何模型。
                     "rotation": {
@@ -1616,6 +1618,9 @@ class ResourceTreeSet(object):
                     "cross_section_type": d.get("cross_section_type", "rectangle"),
                     "extra": legacy_pose_extra,
                 }
+                if raw_pos is not None:
+                    static_pose["position"] = raw_pos
+                    static_pose["position3d"] = raw_pos
 
             # 先构建当前节点的字典（不包含children）
             r_dict = {
@@ -1767,12 +1772,16 @@ class ResourceTreeSet(object):
                 "size_x": res.pose.size.width,
                 "size_y": res.pose.size.height,
                 "size_z": res.pose.size.depth,
-                "location": {
-                    "x": res.position.x,
-                    "y": res.position.y,
-                    "z": res.position.z,
-                    "type": "Coordinate",
-                },
+                "location": (
+                    {
+                        "x": res.position.x,
+                        "y": res.position.y,
+                        "z": res.position.z,
+                        "type": "Coordinate",
+                    }
+                    if res.position is not None
+                    else None
+                ),
                 "rotation": {"x": 0, "y": 0, "z": 0, "type": "Rotation"},
                 "category": res.config.get("category", plr_type),
                 "children": [node_to_plr_dict(child, has_model) for child in node.children],
@@ -1825,8 +1834,11 @@ class ResourceTreeSet(object):
                 from pylabrobot.resources import Coordinate
                 from pylabrobot.serializer import deserialize
 
-                location = cast(Coordinate, deserialize(plr_dict["location"]))
-                plr_resource.location = location
+                plr_resource.location = (
+                    cast(Coordinate, deserialize(plr_dict["location"]))
+                    if plr_dict["location"] is not None
+                    else None
+                )
                 load_all_state_with_unilabos(plr_resource, all_states)
                 # 使用 DeviceNodeResourceTracker 设置 UUID 和 Extra
                 tracker.loop_set_uuid(plr_resource, name_to_uuid)

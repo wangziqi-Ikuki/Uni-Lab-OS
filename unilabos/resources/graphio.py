@@ -96,7 +96,7 @@ def canonicalize_nodes_data(
         if node.get("name", None) is None:
             node["name"] = node.get("id")
             print_status(f"Warning: Node {node.get('id', 'unknown')} missing 'name', defaulting to {node['name']}", "warning")
-        if not isinstance(node.get("position"), dict):
+        if "position" not in node:
             dynamic_position = {}
             x = node.pop("x", None)
             if x is not None:
@@ -107,7 +107,18 @@ def canonicalize_nodes_data(
             z = node.pop("z", None)
             if z is not None:
                 dynamic_position["z"] = z
-            node["position"] = dynamic_position
+            node["position"] = dynamic_position or None
+        elif node["position"] is None:
+            conflicting_axes = [axis for axis in ("x", "y", "z") if node.get(axis) is not None]
+            if conflicting_axes:
+                raise ValueError(
+                    f"资源 {node.get('id', node.get('name'))} 的 position=null "
+                    f"与旧坐标字段 {conflicting_axes} 冲突"
+                )
+        elif not isinstance(node["position"], dict):
+            raise ValueError(
+                f"资源 {node.get('id', node.get('name'))} 的 position 必须是 xyz 对象或 null"
+            )
         if "sample_id" in node:
             sample_id = node.pop("sample_id")
             if sample_id:
@@ -701,13 +712,20 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
                 )
             all_sites[resource["name"]] = normalized_sites
             root_sites = normalized_sites
+        dynamic_position = resource.get("position")
+        if dynamic_position is not None and not isinstance(dynamic_position, dict):
+            raise ValueError(f"资源 {resource['name']} 的 position 必须是 xyz 对象或 null")
         d = {
             "name": resource["name"],
             "type": config.get("type", resource["type"]),
             "size_x": config.get("size_x", 0),
             "size_y": config.get("size_y", 0),
             "size_z": config.get("size_z", 0),
-            "location": {**resource["position"], "type": "Coordinate"},
+            "location": (
+                {**dynamic_position, "type": "Coordinate"}
+                if dynamic_position is not None
+                else None
+            ),
             "rotation": {"x": 0, "y": 0, "z": 0, "type": "Rotation"},  # Resource如果没有rotation，是plr版本太低
             "category": resource["type"],
             "model": config.get("model", None),  # resource中deck没有model
@@ -798,18 +816,23 @@ def resource_plr_to_ulab(resource_plr: "ResourcePLR", parent_name: str = None, w
                 tracker_roots[state_key] = state.pop(state_key)
         dynamic_position = (
             {"x": d["location"]["x"], "y": d["location"]["y"], "z": d["location"]["z"]}
-            if d["location"]
-            else {"x": 0, "y": 0, "z": 0}
+            if d["location"] is not None
+            else None
         )
         if static_pose is None:
             static_pose = {
                 "size": {"width": d["size_x"], "height": d["size_y"], "depth": d["size_z"]},
-                "position": dynamic_position,
-                "position3d": dynamic_position,
-                "rotation": d["rotation"],
+                "rotation": {
+                    "x": d["rotation"]["x"],
+                    "y": d["rotation"]["y"],
+                    "z": d["rotation"]["z"],
+                },
                 "layout": d.get("layout", "x-y"),
                 "cross_section_type": d.get("cross_section_type", "rectangle"),
             }
+            if dynamic_position is not None:
+                static_pose["position"] = dynamic_position
+                static_pose["position3d"] = dynamic_position
         r = {
             "id": d["name"],
             "uuid": getattr(plr_node, "unilabos_uuid", ""),

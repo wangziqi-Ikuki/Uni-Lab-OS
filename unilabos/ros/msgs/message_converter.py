@@ -26,6 +26,10 @@ from unilabos.resources.resource_pose import ResourceDictPosition
 T = TypeVar("T")
 DataClassT = TypeVar("DataClassT")
 
+# ROS Resource.pose.position 不能表达 null。动态位置未知时在 config 中携带
+# 仅供 Adapter 使用的标记，反序列化时立即移除，避免把 Pose() 的零值误当事实。
+ROS_CONFIG_POSITION_UNKNOWN = "unilabos_resource_position_unknown"
+
 # 从配置中获取需要导入的模块列表
 ROS_MODULES = ROSConfig.modules
 
@@ -170,6 +174,14 @@ def obtain_config_with_root_fields(x: dict):
 
 
     config = dict(x.get("config") or {})
+    position_unknown_marker = config.pop(ROS_CONFIG_POSITION_UNKNOWN, None)
+    if position_unknown_marker is not None and not isinstance(position_unknown_marker, bool):
+        raise ValueError(f"config.{ROS_CONFIG_POSITION_UNKNOWN} 必须是布尔值")
+    if x.get("position") is None:
+        config[ROS_CONFIG_POSITION_UNKNOWN] = True
+    elif position_unknown_marker is True:
+        raise ValueError("根字段 position 与 ROS config 的未知位置标记冲突")
+
     root_pose = x.get("pose")
     if root_pose is not None:
         if isinstance(root_pose, BaseModel):
@@ -250,6 +262,34 @@ def json_or_yaml_loads(data: str) -> Any:
         raise e
 
 
+def resource_msg_to_dict(x: Any) -> Dict[str, Any]:
+    """把 ROS Resource 转成规范字典，并恢复可空动态位置。"""
+
+    config = json_or_yaml_loads(x.config or "{}")
+    if not isinstance(config, dict):
+        raise ValueError("ROS Resource.config 必须解码为对象")
+    position_unknown = config.pop(ROS_CONFIG_POSITION_UNKNOWN, False)
+    if not isinstance(position_unknown, bool):
+        raise ValueError(f"config.{ROS_CONFIG_POSITION_UNKNOWN} 必须是布尔值")
+    position = (
+        None
+        if position_unknown
+        else {"x": x.pose.position.x, "y": x.pose.position.y, "z": x.pose.position.z}
+    )
+    return {
+        "id": x.id,
+        "name": x.name,
+        "sample_id": x.sample_id if x.sample_id else None,
+        "children": list(x.children),
+        "parent": x.parent if x.parent else None,
+        "type": x.type,
+        "class": "",
+        "position": position,
+        "config": config,
+        "data": json_or_yaml_loads(x.data or "{}"),
+    }
+
+
 # ROS消息到Python转换器
 _msg_converter_back: Dict[Type, Any] = {
     float: float,
@@ -263,18 +303,7 @@ _msg_converter_back: Dict[Type, Any] = {
     str: str,
     String: lambda x: x.data,
     Point: lambda x: Point3D(x=x.x, y=x.y, z=x.z),
-    Resource: lambda x: {
-        "id": x.id,
-        "name": x.name,
-        "sample_id": x.sample_id if x.sample_id else None,
-        "children": list(x.children),
-        "parent": x.parent if x.parent else None,
-        "type": x.type,
-        "class": "",
-        "position": {"x": x.pose.position.x, "y": x.pose.position.y, "z": x.pose.position.z},
-        "config": json_or_yaml_loads(x.config or "{}"),
-        "data": json_or_yaml_loads(x.data or "{}"),
-    },
+    Resource: resource_msg_to_dict,
 }
 
 # 消息数据类型映射
