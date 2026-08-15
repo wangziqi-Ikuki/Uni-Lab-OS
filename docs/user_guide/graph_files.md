@@ -805,7 +805,7 @@ unilab --ak your_ak --sk your_sk -g test/experiments/Grignard_flow_batchreact_si
 class ResourceDict(BaseModel):
     # === 基础标识 ===
     id: str                          # 资源ID（必需）
-    uuid: str                        # 全局唯一标识符（自动生成）
+    uuid: str                        # 微后端分配的全局唯一标识符
     name: str                        # 显示名称（必需）
 
     # === 类型和分类 ===
@@ -817,8 +817,8 @@ class ResourceDict(BaseModel):
     parent_uuid: Optional[str]       # 父资源UUID
 
     # === 位置和姿态 ===
-    position: ResourceDictPosition   # 位置信息
-    pose: ResourceDictPosition       # 姿态信息（推荐使用）
+    position: ResourceDictPositionObject  # 动态当前位置 xyz（可频繁更新）
+    pose: ResourceDictPosition       # 静态几何与 2D/3D 布局
 
     # === 配置和数据 ===
     config: Dict[str, Any]           # 设备配置参数
@@ -833,6 +833,11 @@ class ResourceDict(BaseModel):
 ```
 
 **Position/Pose 结构**:
+
+`position` 与 `pose.position` 不是别名：根级 `position` 表示 PLR/ROS
+运行时当前位置，移动资源时可以频繁更新；`pose` 保存尺寸、缩放、旋转及前端
+2D/3D 布局等低频静态信息。设备关节数组等非笛卡尔状态仍应放在设备状态字段，
+不要塞入仅有 `x/y/z` 的根级 `position`。
 
 ```python
 class ResourceDictPosition(BaseModel):
