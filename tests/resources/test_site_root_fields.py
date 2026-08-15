@@ -1042,3 +1042,24 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
     assert restored_transport["meta_data"] == {"vendor": {"lot": "A-1"}}
     assert EXTRA_RESOURCE_META_DATA not in restored_transport["config"]
     assert message_converter.ROS_CONFIG_POSITION_UNKNOWN not in restored_transport["config"]
+
+    ros_resource.pose.position.x = 1.0
+    with pytest.raises(ValueError, match="unknown.*非零.*Pose.position.*冲突"):
+        message_converter.convert_from_ros_msg(ros_resource)
+
+    known_resource = message_converter.convert_to_ros_msg(
+        message_converter.Resource,
+        {
+            "id": "known-position",
+            "uuid": owner_uuid,
+            "name": "known-position",
+            "type": "carrier",
+            "class": "",
+            "position": {"x": 1, "y": 2, "z": 3},
+            "config": {},
+            "data": {},
+        },
+    )
+    known_resource.pose.position.z = float("inf")
+    with pytest.raises(ValueError, match="position 必须是有限 xyz"):
+        message_converter.convert_from_ros_msg(known_resource)

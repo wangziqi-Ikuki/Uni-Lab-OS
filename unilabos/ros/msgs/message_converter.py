@@ -6,6 +6,7 @@
 """
 
 import json
+import math
 import traceback
 from io import StringIO
 from typing import Iterable, Any, Dict, Type, TypeVar, Union
@@ -305,11 +306,18 @@ def resource_msg_to_dict(x: Any) -> Dict[str, Any]:
     position_unknown = config.pop(ROS_CONFIG_POSITION_UNKNOWN, False)
     if not isinstance(position_unknown, bool):
         raise ValueError(f"config.{ROS_CONFIG_POSITION_UNKNOWN} 必须是布尔值")
-    position = (
-        None
-        if position_unknown
-        else {"x": x.pose.position.x, "y": x.pose.position.y, "z": x.pose.position.z}
-    )
+    encoded_position = {
+        "x": float(x.pose.position.x),
+        "y": float(x.pose.position.y),
+        "z": float(x.pose.position.z),
+    }
+    if not all(math.isfinite(value) for value in encoded_position.values()):
+        raise ValueError("ROS Resource.pose.position 必须是有限 xyz")
+    if position_unknown and any(value != 0.0 for value in encoded_position.values()):
+        raise ValueError(
+            f"config.{ROS_CONFIG_POSITION_UNKNOWN}=true 与非零 ROS Pose.position 冲突"
+        )
+    position = None if position_unknown else encoded_position
     return {
         "id": x.id,
         "name": x.name,
