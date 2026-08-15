@@ -13,6 +13,7 @@ from unilabos.resources.extra_keys import EXTRA_RESOURCE_CLASS, EXTRA_SITES
 from unilabos.resources.itemized_carrier import ItemizedCarrier
 from unilabos.resources.resource_tracker import (
     DeviceNodeResourceTracker,
+    PLRSerializedSite,
     ResourceDict,
     ResourceSite,
     ResourceTreeSet,
@@ -21,6 +22,7 @@ from unilabos.resources.resource_tracker import (
     merge_resource_sites,
     prepare_resource_creation_payloads,
     prepare_resource_tree_for_creation,
+    resource_site_to_plr_site,
     set_plr_template_name,
     sites_for_plr_deserialization,
 )
@@ -545,6 +547,185 @@ def test_itemized_carrier_deserialization_adapter_uses_native_shape():
             "position": {"x": 1.0, "y": 2.0, "z": 3.0},
             "size": {"width": 4.0, "height": 5.0, "depth": 6.0},
             "content_type": ["tube"],
+        }
+    ]
+
+
+def test_plr_serialized_site_boundary_has_only_native_fields():
+    site = ResourceSite(
+        uuid=str(uuid4()),
+        template_name="StrictCarrier",
+        material_uuid=str(uuid4()),
+        index=7,
+        label="T8",
+        visible=False,
+        occupied_material_uuid=str(uuid4()),
+        position_x=1,
+        position_y=2,
+        position_z=3,
+        width=4,
+        length=5,
+        depth=6,
+        content_type=["plate", "plate"],
+        allowed_resource_template_uuids=["template-1"],
+        meta_data={"vendor": "kept-in-ResourceSite"},
+    )
+
+    native = resource_site_to_plr_site(site, occupied_by="plate-1")
+
+    assert native == {
+        "label": "T8",
+        "visible": False,
+        "occupied_by": "plate-1",
+        "position": {"x": 1.0, "y": 2.0, "z": 3.0},
+        "size": {"width": 4.0, "height": 5.0, "depth": 6.0},
+        "content_type": ["plate"],
+    }
+    assert set(native) == {
+        "label",
+        "visible",
+        "occupied_by",
+        "position",
+        "size",
+        "content_type",
+    }
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        PLRSerializedSite.model_validate({**native, "uuid": site.uuid})
+    with pytest.raises(ValidationError, match="Field required"):
+        PLRSerializedSite.model_validate({key: value for key, value in native.items() if key != "size"})
+
+
+def test_plr_site_adapter_metadata_requires_exact_bidirectional_match():
+    owner_uuid = str(uuid4())
+    occupant_uuid = str(uuid4())
+    site = ResourceSite(
+        uuid=str(uuid4()),
+        template_name="FakeDeck",
+        material_uuid=owner_uuid,
+        index=0,
+        label="T1",
+        occupied_material_uuid=occupant_uuid,
+        position_x=1,
+        position_y=2,
+        position_z=3,
+        width=4,
+        length=5,
+        depth=6,
+        content_type=["plate"],
+    )
+    plate = Resource("plate-1", 1, 1, 1)
+    plate.unilabos_uuid = occupant_uuid
+
+    class FakeDeck:
+        __unilabos_plr_site_format__ = True
+
+        def __init__(self, native_site):
+            self.name = "deck"
+            self.children = [plate]
+            self.sites = [native_site]
+            self._sites = []
+            self._ordering = {}
+            self._site_expected_occupants = {}
+            self._site_expected_occupant_names = {0: "plate-1"}
+
+    native = resource_site_to_plr_site(site, occupied_by="plate-1")
+    deck = FakeDeck(native)
+    apply_plr_site_metadata(deck, {"deck": [site]})
+
+    assert deck._sites == [site]
+    assert deck._site_expected_occupants == {0: occupant_uuid}
+    assert deck._site_expected_occupant_names == {}
+
+    mismatched = deepcopy(native)
+    mismatched["position"]["x"] = 99
+    with pytest.raises(ValueError, match="与根字段不一致"):
+        apply_plr_site_metadata(FakeDeck(mismatched), {"deck": [site]})
+
+
+def test_prcxi_deck_uses_plr_sites_boundary_and_resource_site_storage():
+    prcxi = pytest.importorskip(
+        "unilabos.devices.liquid_handling.prcxi.prcxi",
+        reason="PRCXI 驱动导入依赖 ROS Jazzy 运行时",
+        exc_type=ImportError,
+    )
+    native_site = {
+        "label": "T1",
+        "visible": True,
+        "occupied_by": None,
+        "position": {"x": 10, "y": 20, "z": 30},
+        "size": {"width": 40, "height": 50, "depth": 60},
+        "content_type": ["plate"],
+    }
+    deck = prcxi.PRCXI9300Deck(
+        name="deck",
+        size_x=100,
+        size_y=100,
+        size_z=20,
+        sites=[native_site],
+    )
+
+    assert len(deck._sites) == 1
+    assert isinstance(deck._sites[0], ResourceSite)
+    assert deck._sites[0].position_x == 10
+    assert deck._sites[0].length == 50
+    assert deck.sites == [PLRSerializedSite.model_validate(native_site).model_dump()]
+    assert deck.serialize()["sites"] == deck.sites
+    assert {"uuid", "material_uuid", "template_name", "index"}.isdisjoint(deck.sites[0])
+
+    plate = Resource("plate-1", 10, 10, 10)
+    deck.assign_child_resource(plate, spot=0)
+    assert deck.sites[0]["occupied_by"] == "plate-1"
+    assert deck._sites[0].occupied_material_uuid == plate.unilabos_uuid
+
+    # 本地生成的 UUID 可以在云端/微后端下发正式 UUID 后被替换。
+    cloud_uuid = str(uuid4())
+    plate.unilabos_uuid = cloud_uuid
+    assert deck.sites[0]["occupied_by"] == "plate-1"
+    assert deck._sites[0].occupied_material_uuid == cloud_uuid
+
+    deck.unassign_child_resource(plate)
+    assert deck.sites[0]["occupied_by"] is None
+    assert deck._sites[0].occupied_material_uuid is None
+
+
+def test_prcxi_resource_sites_are_projected_to_plr_constructor_shape():
+    prcxi = pytest.importorskip(
+        "unilabos.devices.liquid_handling.prcxi.prcxi",
+        reason="PRCXI 驱动导入依赖 ROS Jazzy 运行时",
+        exc_type=ImportError,
+    )
+    owner_uuid = str(uuid4())
+    occupant_uuid = str(uuid4())
+    site = ResourceSite(
+        uuid=str(uuid4()),
+        template_name="PRCXI9300Deck",
+        material_uuid=owner_uuid,
+        index=0,
+        label="T1",
+        occupied_material_uuid=occupant_uuid,
+        position_x=1,
+        position_y=2,
+        position_z=3,
+        width=4,
+        length=5,
+        depth=6,
+        content_type=["plate"],
+    )
+
+    native = sites_for_plr_deserialization(
+        prcxi.PRCXI9300Deck,
+        [site],
+        {occupant_uuid: "plate-1"},
+    )
+
+    assert native == [
+        {
+            "label": "T1",
+            "visible": True,
+            "occupied_by": "plate-1",
+            "position": {"x": 1.0, "y": 2.0, "z": 3.0},
+            "size": {"width": 4.0, "height": 5.0, "depth": 6.0},
+            "content_type": ["plate"],
         }
     ]
 

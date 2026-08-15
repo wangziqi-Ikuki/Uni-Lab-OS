@@ -126,6 +126,80 @@ class ResourceDictPosition(BaseModel):
     extra: Optional[Dict[str, Any]] = Field(description="Extra data", default=None)
 
 
+class PLRSerializedSitePosition(BaseModel):
+    """UniLabOS 的 PLR ``sites[]`` 适配层坐标。"""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    x: float
+    y: float
+    z: float
+
+
+class PLRSerializedSiteSize(BaseModel):
+    """UniLabOS 的 PLR ``sites[]`` 适配层尺寸。"""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    width: float = Field(ge=0.0)
+    height: float = Field(ge=0.0)
+    depth: float = Field(ge=0.0)
+
+
+class PLRSerializedSite(BaseModel):
+    """UniLabOS 在 PLR 运行时使用的 ``sites[]`` 适配形状。
+
+    该结构只负责 PLR 构造/序列化边界，不保存 Site UUID、owner UUID 或扩展
+    元数据。完整持久化信息进入资源对象后统一使用 :class:`ResourceSite`。
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+        validate_assignment=True,
+        validate_default=True,
+        allow_inf_nan=False,
+    )
+
+    label: str
+    visible: bool
+    occupied_by: Optional[str]
+    position: PLRSerializedSitePosition
+    size: PLRSerializedSiteSize
+    content_type: List[str]
+
+    @field_validator("label")
+    @classmethod
+    def _require_label(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("PLR Site.label 不能为空")
+        return value.strip()
+
+    @field_validator("occupied_by")
+    @classmethod
+    def _normalize_occupied_by(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("PLR Site.occupied_by 必须是非空资源名或 null")
+        return value.strip()
+
+    @field_validator("content_type")
+    @classmethod
+    def _normalize_content_type(cls, values: List[str]) -> List[str]:
+        result: List[str] = []
+        seen: set[str] = set()
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("PLR Site.content_type 只能包含非空字符串")
+            normalized = value.strip()
+            key = normalized.casefold()
+            if key not in seen:
+                result.append(normalized)
+                seen.add(key)
+        return result
+
+
 class ResourceSiteType(TypedDict, total=False):
     """物料根字段 ``sites`` 中的规范 Site 结构。"""
 
@@ -317,6 +391,32 @@ class ResourceSite(BaseModel):
         if self.occupied_material_uuid == self.material_uuid:
             raise ValueError("Site 不能承载拥有该 Site 的物料本身")
         return self
+
+
+def resource_site_to_plr_site(
+    site: Union[ResourceSite, Dict[str, Any]],
+    *,
+    occupied_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    """把规范 Site 投影成 PLR ``sites[]`` 边界格式。"""
+
+    normalized = site if isinstance(site, ResourceSite) else ResourceSite.model_validate(site)
+    return PLRSerializedSite(
+        label=normalized.label,
+        visible=normalized.visible,
+        occupied_by=occupied_by,
+        position=PLRSerializedSitePosition(
+            x=normalized.position_x,
+            y=normalized.position_y,
+            z=normalized.position_z,
+        ),
+        size=PLRSerializedSiteSize(
+            width=normalized.width,
+            height=normalized.length,
+            depth=normalized.depth,
+        ),
+        content_type=list(normalized.content_type),
+    ).model_dump()
 
 
 class ResourceDictType(TypedDict):
@@ -738,7 +838,10 @@ def sites_for_plr_deserialization(
     ]
     from unilabos.resources.itemized_carrier import ItemizedCarrier
 
-    if not issubclass(plr_cls, ItemizedCarrier):
+    uses_plr_site_format = issubclass(plr_cls, ItemizedCarrier) or bool(
+        getattr(plr_cls, "__unilabos_plr_site_format__", False)
+    )
+    if not uses_plr_site_format:
         return [site.model_dump() for site in normalized]
 
     result: List[Dict[str, Any]] = []
@@ -748,27 +851,10 @@ def sites_for_plr_deserialization(
             occupied_by = material_name_by_uuid.get(site.occupied_material_uuid)
             if occupied_by is None:
                 raise ValueError(
-                    f"ItemizedCarrier Site {site.label} 的 occupied_material_uuid="
+                    f"PLR Site {site.label} 的 occupied_material_uuid="
                     f"{site.occupied_material_uuid} 无法解析为子物料名称"
                 )
-        result.append(
-            {
-                "label": site.label,
-                "visible": site.visible,
-                "occupied_by": occupied_by,
-                "position": {
-                    "x": site.position_x,
-                    "y": site.position_y,
-                    "z": site.position_z,
-                },
-                "size": {
-                    "width": site.width,
-                    "height": site.length,
-                    "depth": site.depth,
-                },
-                "content_type": list(site.content_type),
-            }
-        )
+        result.append(resource_site_to_plr_site(site, occupied_by=occupied_by))
     return result
 
 
@@ -872,7 +958,7 @@ def _merge_native_site_with_sidecar(
     occupants_by_name: Dict[str, str],
     sidecar: Optional[Dict[str, Any]],
 ) -> ResourceSite:
-    """将 ItemizedCarrier 原生 Site 与注入元数据合成规范模型。"""
+    """将 PLR 适配层 Site 与注入元数据合成规范模型。"""
 
     label = str(raw_site.get("label", ordinal))
     injected = ResourceSite.model_validate(sidecar) if sidecar is not None else None
@@ -928,7 +1014,7 @@ def _merge_native_site_with_sidecar(
 def extract_plr_sites(
     resource: "PLRResource", serialized: Optional[Dict[str, Any]] = None
 ) -> Optional[List[ResourceSite]]:
-    """从标准 Carrier 或项目 ItemizedCarrier 抽取规范 Site 快照。"""
+    """从标准 Carrier 或项目 PLR ``sites[]`` 适配类抽取规范 Site 快照。"""
 
     owner_uuid = _ensure_plr_uuid(resource)
     template_name = get_plr_template_name(resource, serialized)
@@ -937,7 +1023,9 @@ def extract_plr_sites(
     if isinstance(serialized_sites, list):
         sidecar_by_label = _get_plr_site_sidecar(resource)
         occupants_by_name: Dict[str, str] = {}
-        for occupant in getattr(resource, "sites", []) or []:
+        runtime_site_values = list(getattr(resource, "sites", []) or [])
+        runtime_site_values.extend(getattr(resource, "children", []) or [])
+        for occupant in runtime_site_values:
             if isinstance(occupant, (str, dict)) or not hasattr(occupant, "name"):
                 continue
             occupant_uuid = _ensure_plr_uuid(occupant)
@@ -1062,15 +1150,50 @@ def apply_plr_site_metadata(
                 restored[current_key] = site_holder
         resource.sites = restored
     elif raw_site_defs is not None and isinstance(plr_sites, list):
-        if hasattr(resource, "_sites") and all(isinstance(site, dict) for site in plr_sites):
-            # PRCXI9300Deck 等以 list[dict] 直接保存 Site 定义。
-            resource._sites = [site.model_dump() for site in site_defs]
+        internal_sites = getattr(resource, "_sites", None)
+        if (
+            bool(getattr(resource, "__unilabos_plr_site_format__", False))
+            and isinstance(internal_sites, list)
+        ):
+            # PRCXI9300Deck 等在 PLR 边界输出 list[dict]，内部保存严格 ResourceSite。
+            if len(plr_sites) != len(site_defs):
+                raise ValueError(
+                    f"PLR 资源 {resource.name} 的 Site 数量与根字段不一致: "
+                    f"native={len(plr_sites)}, canonical={len(site_defs)}"
+                )
+            children_by_uuid: Dict[str, Any] = {}
+            for child in getattr(resource, "children", []) or []:
+                child_uuid = _ensure_plr_uuid(child)
+                if child_uuid is not None:
+                    children_by_uuid[child_uuid] = child
+            for ordinal, (raw_native, site_def) in enumerate(zip(plr_sites, site_defs)):
+                native = PLRSerializedSite.model_validate(raw_native)
+                occupied_by = None
+                if site_def.occupied_material_uuid is not None:
+                    occupant = children_by_uuid.get(site_def.occupied_material_uuid)
+                    if occupant is None:
+                        raise ValueError(
+                            f"PLR 资源 {resource.name} 的 Site {site_def.label} 找不到占用物料 "
+                            f"UUID={site_def.occupied_material_uuid}"
+                        )
+                    occupied_by = str(occupant.name)
+                expected = PLRSerializedSite.model_validate(
+                    resource_site_to_plr_site(site_def, occupied_by=occupied_by)
+                )
+                if native != expected:
+                    raise ValueError(
+                        f"PLR 资源 {resource.name} 的 Site[{ordinal}] 与根字段不一致: "
+                        f"native={native.model_dump()}, canonical={expected.model_dump()}"
+                    )
+            resource._sites = [site.model_copy(deep=True) for site in site_defs]
             if hasattr(resource, "_ordering"):
                 resource._ordering = dict.fromkeys(site.label for site in site_defs)
             if hasattr(resource, "_site_expected_occupants"):
                 resource._site_expected_occupants = {
                     index: site.occupied_material_uuid for index, site in enumerate(site_defs)
                 }
+            if hasattr(resource, "_site_expected_occupant_names"):
+                resource._site_expected_occupant_names = {}
         else:
             # ItemizedCarrier 保存 occupant list，完整 Site 元数据只注入 unilabos_extra。
             from pylabrobot.resources import ResourceHolder
