@@ -1042,3 +1042,50 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
     assert restored_transport["meta_data"] == {"vendor": {"lot": "A-1"}}
     assert EXTRA_RESOURCE_META_DATA not in restored_transport["config"]
     assert message_converter.ROS_CONFIG_POSITION_UNKNOWN not in restored_transport["config"]
+
+
+@pytest.mark.parametrize("legacy_source", ["config", "data"])
+def test_ros_missing_metadata_sidecar_allows_legacy_promotion(legacy_source):
+    message_converter = pytest.importorskip(
+        "unilabos.ros.msgs.message_converter",
+        reason="ROS 消息转换依赖 Jazzy 版 unilabos_msgs.Resource",
+        exc_type=ImportError,
+    )
+    owner_uuid = str(uuid4())
+    legacy_meta_data = {"vendor": {"lot": f"legacy-{legacy_source}"}}
+    ros_resource = message_converter.convert_to_ros_msg(
+        message_converter.Resource,
+        {
+            "id": f"legacy-{legacy_source}",
+            "uuid": owner_uuid,
+            "name": f"legacy-{legacy_source}",
+            "type": "carrier",
+            "class": "",
+            "position": {"x": 1, "y": 2, "z": 3},
+            "config": {},
+            "data": {},
+        },
+    )
+    config = json.loads(ros_resource.config)
+    config.pop(EXTRA_RESOURCE_META_DATA)
+    data = json.loads(ros_resource.data)
+    if legacy_source == "config":
+        config["meta_data"] = legacy_meta_data
+    else:
+        data["meta_data"] = legacy_meta_data
+    ros_resource.config = json.dumps(config)
+    ros_resource.data = json.dumps(data)
+
+    restored = message_converter.convert_from_ros_msg(ros_resource)
+    assert "meta_data" not in restored
+    canonical = ResourceDict.model_validate(
+        _resource_payload(
+            uuid=owner_uuid,
+            config=restored["config"],
+            data=restored["data"],
+            position=restored["position"],
+        )
+    )
+    assert canonical.meta_data == legacy_meta_data
+    assert "meta_data" not in canonical.config
+    assert "meta_data" not in canonical.data

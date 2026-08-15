@@ -136,6 +136,19 @@ def test_resource_meta_data_rejects_conflicting_sidecar():
         )
 
 
+def test_resource_meta_data_rejects_explicit_empty_root_against_legacy_value():
+    with pytest.raises(ValidationError, match="根字段 meta_data.*config.meta_data 冲突"):
+        ResourceDict.model_validate(
+            _resource_payload(
+                meta_data={},
+                config={
+                    "type": "RegularContainer",
+                    "meta_data": {"vendor": "legacy"},
+                },
+            )
+        )
+
+
 def test_ros_transport_uuid_is_promoted_once_and_removed_from_data():
     transport_uuid = str(uuid4())
     resource = ResourceDict.model_validate(

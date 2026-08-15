@@ -1584,6 +1584,8 @@ class ResourceTreeSet(object):
         从plr资源创建ResourceTreeSet
         """
 
+        missing = object()
+
         def replace_plr_type(source: str):
             replace_info = {
                 "plate": "plate",
@@ -1637,8 +1639,8 @@ class ResourceTreeSet(object):
             extra.pop(EXTRA_RESOURCE_CLASS, None)
 
             static_pose = extra.pop(EXTRA_RESOURCE_POSE, None)
-            resource_meta_data = extra.pop(EXTRA_RESOURCE_META_DATA, {})
-            if not isinstance(resource_meta_data, Mapping):
+            resource_meta_data = extra.pop(EXTRA_RESOURCE_META_DATA, missing)
+            if resource_meta_data is not missing and not isinstance(resource_meta_data, Mapping):
                 raise ValueError(
                     f"{res.name}.unilabos_extra.{EXTRA_RESOURCE_META_DATA} 必须是对象"
                 )
@@ -1650,7 +1652,11 @@ class ResourceTreeSet(object):
                     extra,
                     static_pose,
                     legacy_pose_extra,
-                    copy.deepcopy(dict(resource_meta_data)),
+                    (
+                        copy.deepcopy(dict(resource_meta_data))
+                        if resource_meta_data is not missing
+                        else missing
+                    ),
                 )
             )
             for child in res.children:
@@ -1739,10 +1745,11 @@ class ResourceTreeSet(object):
                 },
                 "data": states[d["name"]],
                 "extra": extra,
-                "meta_data": resource_meta_data,
                 "sites": extract_plr_sites(plr_resource, d),
                 "sites_initialized": True,
             }
+            if resource_meta_data is not missing:
+                r_dict["meta_data"] = resource_meta_data
 
             # 先转换为 ResourceDictInstance，获取其中的 ResourceDict
             current_instance = ResourceDictInstance.get_resource_instance_from_dict(r_dict)
