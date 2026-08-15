@@ -20,6 +20,7 @@ from rosidl_parser.definition import UnboundedSequence, NamespacedType, BasicTyp
 from unilabos.utils import logger
 from unilabos.utils.import_manager import ImportManager
 from unilabos.config.config import ROSConfig
+from unilabos.resources.resource_pose import ResourceDictPosition
 
 # 定义泛型类型
 T = TypeVar("T")
@@ -159,13 +160,82 @@ _msg_converter: Dict[Type, Any] = {
             if x.get("position", None) is not None
             else Pose()
         ),
-        config=json.dumps(x.get("config", {})),
+        config=json.dumps(obtain_config_with_root_fields(x)),
         data=json.dumps(obtain_data_with_uuid(x)),
     ),
 }
 
+def obtain_config_with_root_fields(x: dict):
+    """把 ROS Resource 尚未定义的根字段无损暂存到 config。"""
+
+
+    config = dict(x.get("config") or {})
+    root_pose = x.get("pose")
+    if root_pose is not None:
+        if isinstance(root_pose, BaseModel):
+            root_pose = root_pose.model_dump()
+        normalized_root_pose = ResourceDictPosition.model_validate(root_pose).model_dump()
+        config_pose = config.get("pose")
+        if config_pose is not None:
+            if isinstance(config_pose, BaseModel):
+                config_pose = config_pose.model_dump()
+            normalized_config_pose = ResourceDictPosition.model_validate(config_pose).model_dump()
+            if normalized_config_pose != normalized_root_pose:
+                raise ValueError("根字段 pose 与 config.pose 冲突")
+        config["pose"] = normalized_root_pose
+    barcode = x.get("barcode", "")
+    if barcode and not isinstance(barcode, dict) and "barcode" not in config:
+        config["barcode"] = {
+            "data": barcode,
+            "symbology": x.get("barcode_symbology", "") or "",
+            "position_on_resource": "front",
+        }
+    if x.get("template_name"):
+        if config.get("template_name") not in (None, x["template_name"]):
+            raise ValueError("根字段 template_name 与 config.template_name 冲突")
+        config["template_name"] = x["template_name"]
+    if x.get("resource_template_uuid"):
+        if config.get("resource_template_uuid") not in (
+            None,
+            x["resource_template_uuid"],
+        ):
+            raise ValueError(
+                "根字段 resource_template_uuid 与 config.resource_template_uuid 冲突"
+            )
+        config["resource_template_uuid"] = x["resource_template_uuid"]
+    # available_sites 只属于 Registry/ResourceTemplate，不进入实例 ROS payload。
+    config.pop("available_sites", None)
+    if x.get("sites") is not None:
+        root_sites = [
+            site.model_dump() if isinstance(site, BaseModel) else site
+            for site in x["sites"]
+        ]
+        config_sites = config.get("sites")
+        if config_sites is not None:
+            config_sites = [
+                site.model_dump() if isinstance(site, BaseModel) else site
+                for site in config_sites
+            ]
+        if config_sites is not None and config_sites != root_sites:
+            raise ValueError("根字段 sites 与 config.sites 冲突")
+        config["sites"] = root_sites
+        if "sites_initialized" not in x:
+            config.setdefault("sites_initialized", bool(root_sites))
+    if "sites_initialized" in x:
+        if config.get("sites_initialized") is not None and config["sites_initialized"] != x["sites_initialized"]:
+            raise ValueError("根字段 sites_initialized 与 config.sites_initialized 冲突")
+        config["sites_initialized"] = x["sites_initialized"]
+    return config
+
+
 def obtain_data_with_uuid(x: dict):
-    data = x.get("data", {})
+    from unilabos.resources.resource_tracker import TRACKER_STATE_KEYS
+
+    data = dict(x.get("data") or {})
+    # ROS Resource 尚无独立 VolumeTracker 字段，临时组装回旧 data 形态传输。
+    for state_key in TRACKER_STATE_KEYS:
+        if x.get(state_key) is not None:
+            data[state_key] = x[state_key]
     data["unilabos_uuid"] = x.get("uuid", None)
     return data
 
