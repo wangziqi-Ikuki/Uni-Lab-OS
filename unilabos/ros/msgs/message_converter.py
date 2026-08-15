@@ -300,25 +300,26 @@ def resource_msg_to_dict(x: Any) -> Dict[str, Any]:
     config = json_or_yaml_loads(x.config or "{}")
     if not isinstance(config, dict):
         raise ValueError("ROS Resource.config 必须解码为对象")
-    meta_data = config.pop(EXTRA_RESOURCE_META_DATA, {})
-    if not isinstance(meta_data, dict):
+    missing = object()
+    meta_data = config.pop(EXTRA_RESOURCE_META_DATA, missing)
+    if meta_data is not missing and not isinstance(meta_data, dict):
         raise ValueError(f"config.{EXTRA_RESOURCE_META_DATA} 必须是对象")
     position_unknown = config.pop(ROS_CONFIG_POSITION_UNKNOWN, False)
     if not isinstance(position_unknown, bool):
         raise ValueError(f"config.{ROS_CONFIG_POSITION_UNKNOWN} 必须是布尔值")
-    encoded_position = {
-        "x": float(x.pose.position.x),
-        "y": float(x.pose.position.y),
-        "z": float(x.pose.position.z),
-    }
-    if not all(math.isfinite(value) for value in encoded_position.values()):
-        raise ValueError("ROS Resource.pose.position 必须是有限 xyz")
-    if position_unknown and any(value != 0.0 for value in encoded_position.values()):
-        raise ValueError(
-            f"config.{ROS_CONFIG_POSITION_UNKNOWN}=true 与非零 ROS Pose.position 冲突"
-        )
-    position = None if position_unknown else encoded_position
-    return {
+    if position_unknown:
+        # presence=false 时 Pose 只是 ROS 消息的占位 padding，不承载位置事实。
+        position = None
+    else:
+        encoded_position = {
+            "x": float(x.pose.position.x),
+            "y": float(x.pose.position.y),
+            "z": float(x.pose.position.z),
+        }
+        if not all(math.isfinite(value) for value in encoded_position.values()):
+            raise ValueError("ROS Resource.pose.position 必须是有限 xyz")
+        position = encoded_position
+    resource = {
         "id": x.id,
         "name": x.name,
         "sample_id": x.sample_id if x.sample_id else None,
@@ -329,8 +330,10 @@ def resource_msg_to_dict(x: Any) -> Dict[str, Any]:
         "position": position,
         "config": config,
         "data": json_or_yaml_loads(x.data or "{}"),
-        "meta_data": meta_data,
     }
+    if meta_data is not missing:
+        resource["meta_data"] = meta_data
+    return resource
 
 
 # ROS消息到Python转换器

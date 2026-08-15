@@ -839,8 +839,9 @@ def resource_plr_to_ulab(resource_plr: "ResourcePLR", parent_name: str = None, w
     ) -> dict:
         site_defs = extract_plr_sites(plr_node, d)
         plr_extra = copy.deepcopy(getattr(plr_node, "unilabos_extra", {}) or {})
-        resource_meta_data = plr_extra.pop(EXTRA_RESOURCE_META_DATA, {})
-        if not isinstance(resource_meta_data, dict):
+        missing = object()
+        resource_meta_data = plr_extra.pop(EXTRA_RESOURCE_META_DATA, missing)
+        if resource_meta_data is not missing and not isinstance(resource_meta_data, dict):
             raise ValueError(
                 f"资源 {d['name']} 的 unilabos_extra.{EXTRA_RESOURCE_META_DATA} 必须是对象"
             )
@@ -894,10 +895,11 @@ def resource_plr_to_ulab(resource_plr: "ResourcePLR", parent_name: str = None, w
                 if k not in ["name", "children", "parent_name", "location", "sites", "template_name"]
             },
             "data": state,
-            "meta_data": resource_meta_data,
             "sites": [site.model_dump() for site in site_defs] if site_defs is not None else None,
             **tracker_roots,
         }
+        if resource_meta_data is not missing:
+            r["meta_data"] = resource_meta_data
         return r
 
     d = resource_plr.serialize()
