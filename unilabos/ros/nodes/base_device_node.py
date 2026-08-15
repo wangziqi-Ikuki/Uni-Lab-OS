@@ -99,7 +99,7 @@ from unilabos.utils.tracing import (
     submit_with_context,
 )
 from unilabos.utils.type_check import get_type_class, TypeEncoder, get_result_info_str
-from unilabos.utils.exception import DeviceActionError
+from unilabos.utils.exception import ActionResultError, DeviceActionError
 
 if TYPE_CHECKING:
     from pylabrobot.resources import Resource as ResourcePLR
@@ -146,55 +146,54 @@ def _native_driver_result_failed(
 
 
 def _coerce_device_error_info(
-    action_name: str, raw_result: Any, error_text: Any
+    action_name: str,
+    value: Any,
+    error_text: str,
 ) -> Dict[str, Any]:
-    """suc:false（非 Python 异常）失败路径的 ``error_info`` 归一化（P0-2）。
+    """把原生 Action 的失败返回归一化为 Host 可匹配的结构化错误。
 
-    - 设备返回了结构化 ``error_info``（dict 且含 exception_type）→ 透传，
-      并补齐缺失的 mro/message，保证 Host 策略匹配可用；
-    - 未返回 → 合成 ``ActionResultError``，让 suc:false 与 Python 异常
-      走同一套 error_policy 解析。
+    设备自定义异常如果没有提供 MRO，会挂到 ``ActionResultError`` 谱系下；
+    这样既能命中具体异常策略，也能命中原生失败的通用策略。
     """
 
-    error_text = str(error_text or "")
-    provided: Optional[Dict[str, Any]] = None
-    if isinstance(raw_result, dict):
-        candidate = raw_result.get("error_info")
-        if isinstance(candidate, dict) and candidate.get("exception_type"):
-            provided = dict(candidate)
-    if provided is not None:
-        exception_type = str(provided["exception_type"])
-        provided.setdefault("action_name", action_name)
-        mro = provided.get("exception_mro")
-        if not isinstance(mro, list) or not mro:
-            # 设备自定义异常名挂到 ActionResultError 谱系下，
-            # 既能按具体名匹配，也能被 ActionResultError/Exception 通配
-            provided["exception_mro"] = [
-                exception_type,
-                "ActionResultError",
-                "Exception",
-                "BaseException",
-            ]
-        else:
-            provided["exception_mro"] = [str(name) for name in mro]
-        provided.setdefault("error_message", error_text)
-        provided.setdefault("traceback", error_text)
-        return provided
+    source: Dict[str, Any] = {}
+    if isinstance(value, dict):
+        provided = value.get("error_info")
+        source = dict(provided) if isinstance(provided, dict) else value
 
-    message = error_text
-    if isinstance(raw_result, dict):
-        for key in ("error", "message", "reason"):
-            candidate_message = raw_result.get(key)
-            if isinstance(candidate_message, str) and candidate_message:
-                message = candidate_message
-                break
-    return {
-        "action_name": action_name,
-        "exception_type": "ActionResultError",
-        "exception_mro": ["ActionResultError", "Exception", "BaseException"],
-        "error_message": message,
-        "traceback": error_text,
+    exception_type = str(source.get("exception_type") or "ActionResultError")
+    raw_mro = source.get("exception_mro")
+    if isinstance(raw_mro, list) and raw_mro:
+        exception_mro = [str(name) for name in raw_mro]
+    elif exception_type == "ActionResultError":
+        exception_mro = [
+            error_class.__name__ for error_class in ActionResultError.__mro__
+        ]
+    else:
+        exception_mro = [exception_type]
+        exception_mro.extend(
+            error_class.__name__ for error_class in ActionResultError.__mro__
+        )
+
+    error_message = str(
+        source.get("error_message")
+        or source.get("error")
+        or source.get("message")
+        or source.get("reason")
+        or error_text
+        or "device action reported an unsuccessful result"
+    )
+    error_info: Dict[str, Any] = {
+        "action_name": str(source.get("action_name") or action_name),
+        "exception_type": exception_type,
+        "exception_mro": exception_mro,
+        "error_message": error_message,
+        "traceback": str(source.get("traceback") or error_text or error_message),
     }
+    for key in ("category", "severity"):
+        if source.get(key) is not None:
+            error_info[key] = str(source[key])
+    return error_info
 
 
 class RclpyAsyncMutex:
@@ -2602,12 +2601,11 @@ class BaseROS2DeviceNode(Node, DeviceNode, Generic[T]):
                         execution_error_info["severity"] = str(
                             getattr(severity, "value", severity)
                         )
-                elif not execution_success and execution_error_info is None:
-                    # P0-2：suc:false（无 Python 异常）也要产出 error_info，
-                    # 透传设备结构化错误或合成 ActionResultError，
-                    # 使其与异常路径走同一套 error_policy。
+                elif not execution_success:
                     execution_error_info = _coerce_device_error_info(
-                        report_action_name, _raw_result, execution_error
+                        report_action_name,
+                        _raw_result,
+                        execution_error,
                     )
 
             # 清理 feedback timer

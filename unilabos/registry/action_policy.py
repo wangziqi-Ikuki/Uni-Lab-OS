@@ -145,18 +145,18 @@ def normalize_error_policy(
     timeout_action = policy.get("default_on_decision_timeout", "abort")
     if timeout_action not in {"abort", "retry", "skip"}:
         raise ValueError("default_on_decision_timeout 仅支持 abort/retry/skip")
-    # timeout 自动执行 retry/skip 时，它必须是每个异常类前端都会看到的 option，
-    # 否则超时会执行一个从未展示、策略未允许的动作。abort 是无策略时的失败终态
-    # （不会静默继续任何流程），恒许可。
     if timeout_action != "abort":
-        for error_class_name, class_options in options.items():
-            class_actions = {option["action"] for option in class_options}
-            if timeout_action not in class_actions:
-                raise ValueError(
-                    f"default_on_decision_timeout={timeout_action!r} 不在 "
-                    f"options[{error_class_name!r}] 的 action 集合 "
-                    f"{sorted(class_actions)} 中"
-                )
+        missing = [
+            error_class_name
+            for error_class_name, class_options in options.items()
+            if timeout_action
+            not in {str(option.get("action")) for option in class_options}
+        ]
+        if missing:
+            raise ValueError(
+                "default_on_decision_timeout 必须存在于每个异常 options 中；"
+                f"缺少 {timeout_action!r}: {missing}"
+            )
     normalized["default_on_decision_timeout"] = timeout_action
     return normalized
 

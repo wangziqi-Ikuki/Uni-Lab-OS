@@ -1,10 +1,11 @@
 import asyncio
 import ast
 import json
+import time
 
 import pytest
 
-from unilabos.app.ws_client import MessageProcessor, QueueItem
+from unilabos.app.ws_client import MessageProcessor, QueueItem, WebSocketClient
 from unilabos.registry.action_policy import (
     ERROR_DECISION_TARGET_BACKEND,
     ERROR_DECISION_TARGET_MICRO_BACKEND,
@@ -215,6 +216,41 @@ def test_policy_rejects_boolean_numeric_settings(field, value):
         normalize_error_policy(policy)
 
 
+def test_policy_requires_timeout_action_for_every_exception_class():
+    with pytest.raises(ValueError, match="每个异常 options"):
+        normalize_error_policy(
+            {
+                "options": {
+                    "CommunicationError": [
+                        {"action": "retry", "label": "重试"},
+                    ],
+                    "ValueError": [
+                        {"action": "abort", "label": "终止"},
+                    ],
+                },
+                "default_on_decision_timeout": "retry",
+            }
+        )
+
+
+def test_policy_accepts_timeout_action_present_for_every_exception_class():
+    policy = normalize_error_policy(
+        {
+            "options": {
+                "CommunicationError": [
+                    {"action": "skip", "label": "跳过"},
+                ],
+                "ValueError": [
+                    {"action": "skip", "label": "跳过"},
+                ],
+            },
+            "default_on_decision_timeout": "skip",
+        }
+    )
+
+    assert policy["default_on_decision_timeout"] == "skip"
+
+
 def test_failed_result_carries_structured_error_info():
     error_info = {
         "exception_type": "CommunicationError",
@@ -247,19 +283,117 @@ class _Logger:
 class _DecisionBridge:
     def __init__(self):
         self.reports = []
+        self.resolved_reports = []
 
     def publish_job_error_decision_required(self, report):
         self.reports.append(report)
         return True
 
+    def publish_job_error_decision_resolved(self, report):
+        self.resolved_reports.append(report)
+        return True
+
+
+def test_ws_resolved_error_decision_uses_documented_envelope():
+    class _Processor:
+        def __init__(self):
+            self.messages = []
+
+        def send_message(self, message):
+            self.messages.append(message)
+            return True
+
+    class _Client:
+        is_disabled = False
+        message_processor = _Processor()
+
+        @staticmethod
+        def is_connected():
+            return True
+
+    client = _Client()
+    report = {"decision_id": "d-1", "selected_action": "abort"}
+
+    assert WebSocketClient.publish_job_error_decision_resolved(client, report)
+    assert client.message_processor.messages == [
+        {"action": "job_error_decision_resolved", "data": report}
+    ]
+
+
+def test_ws_reconnect_replays_pending_and_resolved_decisions(monkeypatch):
+    class _Host:
+        @staticmethod
+        def get_pending_action_error_decisions(decision_target=None):
+            assert decision_target == ERROR_DECISION_TARGET_BACKEND
+            return [{"decision_id": "pending-1"}]
+
+        @staticmethod
+        def get_resolved_action_error_decisions(decision_target=None):
+            assert decision_target == ERROR_DECISION_TARGET_BACKEND
+            return [{"decision_id": "resolved-1"}]
+
+    class _Client:
+        is_disabled = False
+
+        def __init__(self):
+            self.required = []
+            self.resolved = []
+
+        @staticmethod
+        def is_connected():
+            return True
+
+        def publish_job_error_decision_required(self, report):
+            self.required.append(report)
+            return True
+
+        def publish_job_error_decision_resolved(self, report):
+            self.resolved.append(report)
+            return True
+
+    monkeypatch.setattr(
+        HostNode,
+        "get_instance",
+        classmethod(lambda cls, index=0: _Host()),
+    )
+    client = _Client()
+
+    WebSocketClient.report_action_error_decisions(client)
+
+    assert client.required == [{"decision_id": "pending-1"}]
+    assert client.resolved == [{"decision_id": "resolved-1"}]
+
 
 class FakeHostDecisionNode:
+    _ACTION_ERROR_DECISION_TOMBSTONE_TTL_SECONDS = (
+        HostNode._ACTION_ERROR_DECISION_TOMBSTONE_TTL_SECONDS
+    )
     _begin_action_error_decision = HostNode._begin_action_error_decision
     _emit_local_action_event = staticmethod(HostNode._emit_local_action_event)
     _handle_action_error_decision_timeout = (
         HostNode._handle_action_error_decision_timeout
     )
     handle_action_error_decision = HostNode.handle_action_error_decision
+    _publish_action_error_decision_resolved = (
+        HostNode._publish_action_error_decision_resolved
+    )
+    _prune_action_error_decision_tombstones_locked = (
+        HostNode._prune_action_error_decision_tombstones_locked
+    )
+    _remember_action_error_decision_resolution_locked = (
+        HostNode._remember_action_error_decision_resolution_locked
+    )
+    get_resolved_action_error_decision = (
+        HostNode.get_resolved_action_error_decision
+    )
+    get_resolved_action_error_decisions = (
+        HostNode.get_resolved_action_error_decisions
+    )
+    replay_action_error_decision_resolution = (
+        HostNode.replay_action_error_decision_resolution
+    )
+    _request_goal_cancel = HostNode._request_goal_cancel
+    cancel_job = HostNode.cancel_job
     get_pending_action_error_decisions = (
         HostNode.get_pending_action_error_decisions
     )
@@ -274,7 +408,9 @@ class FakeHostDecisionNode:
         self._canceled_jobs = set()
         self.cancelled_goals = []
         self._pending_action_error_decisions = {}
+        self._resolved_action_error_decisions = {}
         self._pending_action_error_decisions_lock = threading.RLock()
+        self._canceled_jobs = set()
         self._error_execution_contexts = {
             "job-1": {
                 "item": _queue_item(),
@@ -328,6 +464,8 @@ class FakeHostDecisionNode:
     ):
         self.finished.append((item, status, return_info, result_data))
         self._error_execution_contexts.pop(item.job_id, None)
+        self._goals.pop(item.job_id, None)
+        self._canceled_jobs.discard(item.job_id)
 
 
 def _queue_item(
@@ -381,6 +519,23 @@ def _begin_pending(host, policy=None, item=None):
     return decision_id
 
 
+def _decision(
+    decision_id,
+    action,
+    *,
+    job_id="job-1",
+    device_id="device-1",
+    **extra,
+):
+    return {
+        "decision_id": decision_id,
+        "job_id": job_id,
+        "device_id": device_id,
+        "action": action,
+        **extra,
+    }
+
+
 def test_host_owns_decision_and_publishes_registry_options():
     host = FakeHostDecisionNode()
     decision_id = _begin_pending(host)
@@ -402,7 +557,7 @@ def test_host_owns_decision_and_publishes_registry_options():
     assert host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "abort"},
+        _decision(decision_id, "abort"),
     )
 
 
@@ -456,6 +611,28 @@ def test_device_node_compatibility_handler_rejects_error_decisions():
     )
 
 
+@pytest.mark.parametrize("missing", ["decision_id", "job_id", "device_id"])
+def test_ws_decision_requires_complete_identity(monkeypatch, missing):
+    class _Host:
+        def handle_action_error_decision(self, *args, **kwargs):
+            raise AssertionError("incomplete identity must not reach HostNode")
+
+    monkeypatch.setattr(
+        HostNode,
+        "get_instance",
+        classmethod(lambda cls, index=0: _Host()),
+    )
+    payload = {
+        "decision_id": "decision-ws",
+        "job_id": "job-ws",
+        "device_id": "remote-device",
+        "action": "retry",
+    }
+    payload.pop(missing)
+
+    asyncio.run(MessageProcessor._handle_job_error_decision(object(), payload))
+
+
 def test_host_micro_backend_decision_stays_local_and_rejects_cloud_reply():
     from unilabos.app.scheduler.monitor import monitor_bus
 
@@ -480,13 +657,13 @@ def test_host_micro_backend_decision_stays_local_and_rejects_cloud_reply():
         assert not host.handle_action_error_decision(
             decision_id,
             "job-1",
-            {"action": "abort"},
+            _decision(decision_id, "abort"),
             decision_target=ERROR_DECISION_TARGET_BACKEND,
         )
         assert host.handle_action_error_decision(
             decision_id,
             "job-1",
-            {"action": "retry"},
+            _decision(decision_id, "retry"),
             decision_target=ERROR_DECISION_TARGET_MICRO_BACKEND,
         )
         resolved_event = event_queue.get(timeout=1)
@@ -593,18 +770,32 @@ def test_micro_backend_rest_contract_roundtrip(monkeypatch):
     assert snapshot.json()["host_ready"] is True
     assert snapshot.json()["pending_error_decisions"][0]["decision_id"] == decision_id
 
-    response = client.post(
+    incomplete = client.post(
         f"/api/v1/error-decisions/{decision_id}",
         json={"action": "skip", "reason": "operator confirmed"},
+    )
+    assert incomplete.status_code == 422
+
+    request = _decision(
+        decision_id,
+        "skip",
+        reason="operator confirmed",
+    )
+    response = client.post(
+        f"/api/v1/error-decisions/{decision_id}",
+        json=request,
     )
     assert response.status_code == 200
     assert response.json() == {"decision_id": decision_id, "status": "delivered"}
 
     response = client.post(
         f"/api/v1/error-decisions/{decision_id}",
-        json={"action": "skip"},
+        json=request,
     )
-    assert response.status_code == 404
+    assert response.status_code == 200
+    assert response.json()["status"] == "resolved"
+    assert response.json()["replayed"] is True
+    assert response.json()["resolution"]["selected_action"] == "skip"
 
     store_job_result(
         "job-poll",
@@ -645,7 +836,7 @@ def test_host_retry_uses_existing_action_client_path_and_new_transport_id():
     assert host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "retry"},
+        _decision(decision_id, "retry"),
     )
 
     args, kwargs = host.sent_goals[0]
@@ -666,53 +857,124 @@ def test_host_decision_validates_identity_and_first_result_wins():
     assert not host.handle_action_error_decision(
         decision_id,
         "other-job",
-        {"action": "retry"},
+        _decision(decision_id, "retry", job_id="other-job"),
     )
     assert not host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"decision_id": "other-decision", "action": "retry"},
+        _decision("other-decision", "retry"),
     )
     assert host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "skip", "result": {"ignored": True}},
+        _decision(decision_id, "skip", result={"ignored": True}),
     )
     assert not host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "abort"},
+        _decision(decision_id, "abort"),
     )
     assert host.finished[0][1] == "success"
     assert host.finished[0][2]["suc_type"] == SUCCESS_TYPE_SKIP
+    assert host.bridge.resolved_reports[0]["selected_action"] == "skip"
 
 
-def test_host_retry_exhausted_hides_retry_and_fails_closed():
-    # 预算耗尽且只剩 retry 选项：不再创建决策点，任务按普通失败落终态
+@pytest.mark.parametrize("missing", ["decision_id", "job_id", "device_id"])
+def test_host_decision_requires_complete_identity(missing):
+    host = FakeHostDecisionNode()
+    decision_id = _begin_pending(host)
+    decision = _decision(decision_id, "abort")
+    decision.pop(missing)
+
+    assert not host.handle_action_error_decision(
+        decision_id,
+        "job-1",
+        decision,
+    )
+    assert decision_id in host._pending_action_error_decisions
+
+
+def test_expired_manual_decision_atomically_runs_timeout_default():
+    host = FakeHostDecisionNode()
+    decision_id = _begin_pending(host)
+    pending = host._pending_action_error_decisions[decision_id]
+    pending["timer"].cancel()
+    pending["error_info"]["expires_at"] = time.time() - 1
+
+    assert not host.handle_action_error_decision(
+        decision_id,
+        "job-1",
+        _decision(decision_id, "retry"),
+    )
+
+    assert not host._pending_action_error_decisions
+    assert not host.sent_goals
+    assert host.finished[0][1] == "failed"
+    assert host.bridge.resolved_reports[0]["selected_action"] == "abort"
+    assert host.bridge.resolved_reports[0]["reason"] == "decision_timeout"
+    resolved = host.get_resolved_action_error_decision(
+        decision_id,
+        "job-1",
+        "device-1",
+        decision_target=ERROR_DECISION_TARGET_BACKEND,
+    )
+    assert resolved == host.bridge.resolved_reports[0]
+
+
+def test_resolved_decision_replay_does_not_execute_twice():
+    host = FakeHostDecisionNode()
+    decision_id = _begin_pending(host)
+    assert host.handle_action_error_decision(
+        decision_id,
+        "job-1",
+        _decision(decision_id, "skip"),
+    )
+
+    replayed = host.replay_action_error_decision_resolution(
+        decision_id,
+        "job-1",
+        "device-1",
+        decision_target=ERROR_DECISION_TARGET_BACKEND,
+    )
+
+    assert replayed == host.bridge.resolved_reports[0]
+    assert host.bridge.resolved_reports == [replayed, replayed]
+    assert len(host.finished) == 1
+
+
+def test_host_retry_limit_fails_closed():
     host = FakeHostDecisionNode()
     host._error_execution_contexts["job-1"]["retry_count"] = 1
     host._action_value_mappings["device-1"]["run"]["error_policy"] = (
         normalize_error_policy(
             {
                 "options": {
-                    "CommunicationError": [{"action": "retry", "label": "重试"}]
+                    "CommunicationError": [
+                        {"action": "retry", "label": "重试"}
+                    ]
                 },
                 "max_retries": 1,
             }
         )
     )
+
+    return_info = _error_return_info()
     assert not host._begin_action_error_decision(
         _queue_item(),
-        _error_return_info(),
+        return_info,
         {"return_info": "failed"},
     )
+    assert not host.sent_goals
     assert not host._pending_action_error_decisions
+    assert not host.bridge.reports
+    assert "达到最大重试次数（1）" in return_info["error"]
 
-    # 还有其它选项时：决策点创建，但耗尽的 retry 不再展示（yb 语义）
-    host2 = FakeHostDecisionNode()
-    host2._error_execution_contexts["job-1"]["retry_count"] = 1
+
+def test_host_retry_exhaustion_hides_retry_and_timeout_falls_back_to_abort():
+    host = FakeHostDecisionNode()
+    host._error_execution_contexts["job-1"]["retry_count"] = 1
     decision_id = _begin_pending(
-        host2,
+        host,
         {
             "options": {
                 "CommunicationError": [
@@ -721,25 +983,43 @@ def test_host_retry_exhausted_hides_retry_and_fails_closed():
                 ]
             },
             "max_retries": 1,
+            "default_on_decision_timeout": "retry",
         },
     )
-    report = host2.bridge.reports[-1]
-    assert [option["action"] for option in report["options"]] == ["abort"]
-    assert "最大重试次数" in report["error_message"]
 
-    # 提交未展示的 retry 被拒绝（前端只能选 Host 返回的 options）
-    assert not host2.handle_action_error_decision(
+    report = host.bridge.reports[0]
+    assert [option["action"] for option in report["options"]] == ["abort"]
+    assert "达到最大重试次数（1）" in report["error_message"]
+    assert report["default_on_decision_timeout"] == "abort"
+
+    host._handle_action_error_decision_timeout(decision_id)
+
+    assert host.finished[0][1] == "failed"
+    assert host.bridge.resolved_reports[0]["selected_action"] == "abort"
+    assert host.bridge.resolved_reports[0]["reason"] == "decision_timeout"
+
+
+def test_cancel_pending_error_decision_closes_timer_and_rejects_late_reply():
+    host = FakeHostDecisionNode()
+    decision_id = _begin_pending(host)
+    timer = host._pending_action_error_decisions[decision_id]["timer"]
+
+    assert host.cancel_job("job-1")
+
+    timer.join(timeout=1)
+    assert not timer.is_alive()
+    assert not host._pending_action_error_decisions
+    assert not host._error_execution_contexts
+    assert host.finished[0][1] == "canceled"
+    assert host.bridge.resolved_reports[0]["selected_action"] == "abort"
+    assert host.bridge.resolved_reports[0]["reason"] == "job_canceled"
+    assert not host.cancel_job("job-1")
+    assert len(host.bridge.resolved_reports) == 1
+    assert not host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "retry"},
+        _decision(decision_id, "retry"),
     )
-    assert host2.handle_action_error_decision(
-        decision_id,
-        "job-1",
-        {"action": "abort"},
-    )
-    assert not host2.sent_goals
-    assert host2.finished[0][1] == "failed"
 
 
 def test_host_dispatches_registered_fallback_action():
@@ -762,7 +1042,7 @@ def test_host_dispatches_registered_fallback_action():
     assert host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "reset_connection"},
+        _decision(decision_id, "reset_connection"),
     )
 
     args, kwargs = host.sent_goals[0]
@@ -780,14 +1060,14 @@ def test_host_rejects_unconfigured_backend_option_without_consuming_pending():
     assert not host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "force_success"},
+        _decision(decision_id, "force_success"),
     )
     assert decision_id in host._pending_action_error_decisions
 
     assert host.handle_action_error_decision(
         decision_id,
         "job-1",
-        {"action": "abort"},
+        _decision(decision_id, "abort"),
     )
 
 
@@ -875,11 +1155,11 @@ def test_cancel_job_awaiting_decision_produces_single_canceled_terminal():
     host = FakeHostDecisionNode()
     decision_id = _begin_pending(host)
 
-    assert host.cancel_job("job-1") == "canceled"
-    # pending 清理 + timer 取消 + 一次 failed 终态
+    assert host.cancel_job("job-1")
+    # pending 清理 + timer 取消 + 一次 canceled 终态
     assert decision_id not in host._pending_action_error_decisions
     assert len(host.finished) == 1
-    assert host.finished[0][1] == "failed"
+    assert host.finished[0][1] == "canceled"
     assert host.finished[0][2]["error"] == "Job was cancelled"
     # 取消后不允许再决策（后续 retry 被拒）
     assert not host.handle_action_error_decision(
@@ -890,7 +1170,7 @@ def test_cancel_job_awaiting_decision_produces_single_canceled_terminal():
 
 def test_cancel_job_running_goal_requests_ros_cancel():
     host = FakeHostDecisionNode()
-    assert host.cancel_job("job-1") == "cancel_requested"
+    assert host.cancel_job("job-1")
     assert host.cancelled_goals == ["job-1"]
     assert "job-1" in host._canceled_jobs
     # 已请求取消的 job 即使失败也不再进入异常决策
@@ -904,11 +1184,11 @@ def test_cancel_job_running_goal_requests_ros_cancel():
 def test_cancel_job_retry_in_flight_marks_and_defers():
     host = FakeHostDecisionNode()
     host._goals.clear()  # goal response 尚未回调，仅存在重试上下文
-    assert host.cancel_job("job-1") == "cancel_requested"
+    assert host.cancel_job("job-1")
     assert "job-1" in host._canceled_jobs
     assert not host.cancelled_goals  # 等 goal 被接受后再补发 ROS 取消
 
-    assert host.cancel_job("job-unknown") == "not_found"
+    assert not host.cancel_job("job-unknown")
 
 
 def test_scheduler_cancel_workflow_propagates_to_dispatcher():
@@ -967,7 +1247,7 @@ def test_backend_cancel_removes_queued_job_and_forwards_running():
 
         def cancel_job(self, job_id):
             self.cancelled.append(job_id)
-            return "cancel_requested"
+            return True
 
     fake_host = _CancelHost()
     backend = JobExecutionBackend(host_node_getter=lambda: fake_host)
