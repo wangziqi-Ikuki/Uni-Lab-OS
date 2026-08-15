@@ -428,17 +428,47 @@ def get_device_actions(device_id: str) -> Tuple[bool, Dict[str, Any]]:
         from unilabos.ros.nodes.base_device_node import registered_devices
         from unilabos.app.web.utils.action_utils import get_action_info
 
-        # 检查设备是否已注册
-        if device_id not in registered_devices:
+        actions_list = {}
+        action_sources: Dict[str, Tuple[Any, str]] = {}
+        if device_id in registered_devices:
+            device_info = registered_devices[device_id]
+            for action_name, action_server in device_info.get("actions", {}).items():
+                action_sources[action_name] = (action_server, "")
+        elif device_id in host_node.devices_names:
+            # Slave devices live in another process, so they are absent from
+            # this process's `registered_devices`.  HostNode's directed ROS
+            # clients and reported action mappings are the runtime authority.
+            namespace = host_node.devices_names[device_id]
+            mappings = host_node._action_value_mappings.get(device_id, {})
+            for action_name, mapping in mappings.items():
+                if not isinstance(mapping, dict):
+                    continue
+                mapping_type = str(mapping.get("type") or "")
+                if (
+                    action_name.startswith("auto-")
+                    or "UniLabJsonCommand" in mapping_type
+                ):
+                    concrete_name = (
+                        "_execute_driver_command_async"
+                        if "Async" in mapping_type
+                        else "_execute_driver_command"
+                    )
+                else:
+                    concrete_name = action_name
+                action_path = f"{namespace}/{concrete_name}"
+                action_client = host_node._action_clients.get(action_path)
+                if action_client is not None:
+                    action_sources[action_name] = (action_client, action_path)
+        else:
             return False, {"error": f"Device not found: {device_id}"}
 
-        device_info = registered_devices[device_id]
-        actions = device_info.get("actions", {})
-
-        actions_list = {}
-        for action_name, action_server in actions.items():
+        for action_name, (action_endpoint, action_path) in action_sources.items():
             try:
-                action_info = get_action_info(action_server, action_name)
+                action_info = (
+                    get_action_info(action_endpoint, full_name=action_path)
+                    if action_path
+                    else get_action_info(action_endpoint, action_name)
+                )
                 # 检查动作是否繁忙
                 is_busy, current_job = check_device_action_busy(device_id, action_name)
                 actions_list[action_name] = {
@@ -447,10 +477,12 @@ def get_device_actions(device_id: str) -> Tuple[bool, Dict[str, Any]]:
                     "current_job_id": current_job[:8] if current_job else None,
                 }
             except Exception as e:
-                logger.warning(f"[Controller] Error getting action info for {action_name}: {str(e)}")
+                logger.warning(
+                    f"[Controller] Error getting action info for {action_name}: {str(e)}"
+                )
                 actions_list[action_name] = {
                     "type_name": "unknown",
-                    "action_path": f"/devices/{device_id}/{action_name}",
+                    "action_path": action_path or f"/devices/{device_id}/{action_name}",
                     "is_busy": False,
                     "error": str(e),
                 }
