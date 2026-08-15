@@ -838,6 +838,11 @@ def sites_for_plr_deserialization(
     ]
     from unilabos.resources.itemized_carrier import ItemizedCarrier
 
+    # PRCXI 等内部直接使用 ResourceSite。这里是构造输入，不是 PLR serializer 输出，
+    # 因此保留规范模型，避免先丢掉身份字段再生成临时 UUID。
+    if bool(getattr(plr_cls, "__unilabos_resource_site_storage__", False)):
+        return [site.model_dump() for site in normalized]
+
     uses_plr_site_format = issubclass(plr_cls, ItemizedCarrier) or bool(
         getattr(plr_cls, "__unilabos_plr_site_format__", False)
     )
@@ -1150,23 +1155,26 @@ def apply_plr_site_metadata(
                 restored[current_key] = site_holder
         resource.sites = restored
     elif raw_site_defs is not None and isinstance(plr_sites, list):
-        internal_sites = getattr(resource, "_sites", None)
-        if (
-            bool(getattr(resource, "__unilabos_plr_site_format__", False))
-            and isinstance(internal_sites, list)
-        ):
-            # PRCXI9300Deck 等在 PLR 边界输出 list[dict]，内部保存严格 ResourceSite。
-            if len(plr_sites) != len(site_defs):
+        uses_resource_site_storage = bool(
+            getattr(resource, "__unilabos_resource_site_storage__", False)
+        ) and all(isinstance(site, ResourceSite) for site in plr_sites)
+        if uses_resource_site_storage:
+            # PRCXI9300Deck 等运行时直接保存 ResourceSite，仅序列化边界投影成 PLR 字典。
+            serialize_plr_sites = getattr(resource, "_serialize_plr_sites", None)
+            if not callable(serialize_plr_sites):
+                raise ValueError(f"PLR 资源 {resource.name} 缺少 _serialize_plr_sites()")
+            native_sites = serialize_plr_sites()
+            if len(native_sites) != len(site_defs):
                 raise ValueError(
                     f"PLR 资源 {resource.name} 的 Site 数量与根字段不一致: "
-                    f"native={len(plr_sites)}, canonical={len(site_defs)}"
+                    f"native={len(native_sites)}, canonical={len(site_defs)}"
                 )
             children_by_uuid: Dict[str, Any] = {}
             for child in getattr(resource, "children", []) or []:
                 child_uuid = _ensure_plr_uuid(child)
                 if child_uuid is not None:
                     children_by_uuid[child_uuid] = child
-            for ordinal, (raw_native, site_def) in enumerate(zip(plr_sites, site_defs)):
+            for ordinal, (raw_native, site_def) in enumerate(zip(native_sites, site_defs)):
                 native = PLRSerializedSite.model_validate(raw_native)
                 occupied_by = None
                 if site_def.occupied_material_uuid is not None:
@@ -1185,7 +1193,7 @@ def apply_plr_site_metadata(
                         f"PLR 资源 {resource.name} 的 Site[{ordinal}] 与根字段不一致: "
                         f"native={native.model_dump()}, canonical={expected.model_dump()}"
                     )
-            resource._sites = [site.model_copy(deep=True) for site in site_defs]
+            resource.sites = [site.model_copy(deep=True) for site in site_defs]
             if hasattr(resource, "_ordering"):
                 resource._ordering = dict.fromkeys(site.label for site in site_defs)
             if hasattr(resource, "_site_expected_occupants"):

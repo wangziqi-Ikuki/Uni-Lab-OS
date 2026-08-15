@@ -99,6 +99,8 @@ class PRCXI9300Deck(Deck):
 
     # 标记该类的构造/序列化边界使用 UniLabOS 的 PLR sites[] 适配格式。
     __unilabos_plr_site_format__ = True
+    # 运行时 sites 直接保存 ResourceSite；PLR 形状只在 serialize() 边界生成。
+    __unilabos_resource_site_storage__ = True
 
     # T1-T16 默认位置 (4列×4行)
     _DEFAULT_SITE_POSITIONS = [
@@ -111,27 +113,34 @@ class PRCXI9300Deck(Deck):
     _DEFAULT_CONTENT_TYPE = ["plate", "tip_rack", "plates", "tip_racks", "tube_rack", "adaptor"]
 
     @classmethod
-    def _default_plr_sites(cls) -> List[Dict[str, Any]]:
-        """生成符合 PLR 边界格式的默认槽位定义。"""
+    def _default_resource_sites(cls, owner_uuid: str, template_name: str) -> List[ResourceSite]:
+        """生成 PRCXI 默认的内部 ResourceSite。"""
 
         return [
-            PLRSerializedSite(
+            ResourceSite(
+                uuid=str(uuid.uuid4()),
+                template_name=template_name,
+                material_uuid=owner_uuid,
+                index=index,
                 label=f"T{index + 1}",
                 visible=True,
-                occupied_by=None,
-                position={"x": x, "y": y, "z": z},
-                size=cls._DEFAULT_SITE_SIZE,
+                occupied_material_uuid=None,
+                position_x=x,
+                position_y=y,
+                position_z=z,
+                width=cls._DEFAULT_SITE_SIZE["width"],
+                length=cls._DEFAULT_SITE_SIZE["height"],
+                depth=cls._DEFAULT_SITE_SIZE["depth"],
                 content_type=list(cls._DEFAULT_CONTENT_TYPE),
-            ).model_dump()
+            )
             for index, (x, y, z) in enumerate(cls._DEFAULT_SITE_POSITIONS)
         ]
 
-    @property
-    def sites(self) -> List[Dict[str, Any]]:
-        """以项目 PLR 适配格式输出 Site；完整协议字段保存在 ``_sites``。"""
+    def _serialize_plr_sites(self) -> List[Dict[str, Any]]:
+        """把内部 ResourceSite 投影成项目 PLR ``sites[]`` 适配格式。"""
 
         sites_out: List[Dict[str, Any]] = []
-        for i, site in enumerate(self._sites):
+        for i, site in enumerate(self.sites):
             occupied = self._get_site_resource(i)
             occupied_by = self._site_expected_occupant_names.get(i)
             if occupied is not None:
@@ -147,7 +156,7 @@ class PRCXI9300Deck(Deck):
                     )
                 if site.occupied_material_uuid != str(occupied_uuid):
                     site = site.model_copy(update={"occupied_material_uuid": str(occupied_uuid)})
-                    self._sites[i] = site
+                    self.sites[i] = site
                 occupied_by = occupied.name
                 self._site_expected_occupant_names.pop(i, None)
             sites_out.append(resource_site_to_plr_site(site, occupied_by=occupied_by))
@@ -166,97 +175,80 @@ class PRCXI9300Deck(Deck):
         if not getattr(self, "unilabos_uuid", ""):
             self.unilabos_uuid = str(uuid.uuid4())
 
-        raw_sites = list(sites) if sites is not None else self._default_plr_sites()
         template_name = self.__class__.__name__
-        canonical_payloads = [
-            site.model_dump() if isinstance(site, ResourceSite) else site
-            for site in raw_sites
-        ]
-        owner_uuids = {
-            str(site["material_uuid"])
-            for site in canonical_payloads
-            if isinstance(site, dict) and site.get("material_uuid")
-        }
-        template_names = {
-            str(site["template_name"])
-            for site in canonical_payloads
-            if isinstance(site, dict) and site.get("template_name")
-        }
-        if len(owner_uuids) > 1:
-            raise ValueError(f"Deck {name} 的 Sites 包含多个 material_uuid: {sorted(owner_uuids)}")
-        if len(template_names) > 1:
-            raise ValueError(f"Deck {name} 的 Sites 包含多个 template_name: {sorted(template_names)}")
-        if owner_uuids:
-            self.unilabos_uuid = next(iter(owner_uuids))
-        if template_names:
-            template_name = next(iter(template_names))
-        set_plr_template_name(self, template_name)
-
-        self._sites: List[ResourceSite] = []
         self._site_expected_occupants: Dict[int, Optional[str]] = {}
         self._site_expected_occupant_names: Dict[int, str] = {}
-        for index, raw_site in enumerate(raw_sites):
-            if isinstance(raw_site, ResourceSite):
-                site = raw_site.model_copy(deep=True)
-            else:
-                payload = raw_site.model_dump() if isinstance(raw_site, PLRSerializedSite) else dict(raw_site)
-                is_canonical = any(
-                    key in payload
-                    for key in (
-                        "schema_version",
-                        "uuid",
-                        "template_name",
-                        "material_uuid",
-                        "occupied_material_uuid",
+        raw_sites = list(sites) if sites is not None else None
+        if raw_sites is None:
+            self.sites = self._default_resource_sites(str(self.unilabos_uuid), template_name)
+        elif not raw_sites:
+            self.sites = []
+        else:
+            canonical_flags = [
+                isinstance(raw_site, ResourceSite)
+                or (
+                    isinstance(raw_site, dict)
+                    and any(
+                        key in raw_site
+                        for key in ("schema_version", "uuid", "template_name", "material_uuid")
                     )
                 )
-                if is_canonical:
-                    payload.setdefault("uuid", str(uuid.uuid4()))
-                    payload.setdefault("template_name", template_name)
-                    payload.setdefault("material_uuid", str(self.unilabos_uuid))
-                    payload.setdefault("index", index)
-                    payload.setdefault("label", f"T{index + 1}")
-                    site = ResourceSite.model_validate(payload)
-                else:
-                    native = PLRSerializedSite.model_validate(payload)
+                for raw_site in raw_sites
+            ]
+            if any(canonical_flags) and not all(canonical_flags):
+                raise ValueError(f"Deck {name} 的 sites 不能混用 ResourceSite 与 PLR 序列化格式")
+
+            if all(canonical_flags):
+                self.sites = [
+                    raw_site.model_copy(deep=True)
+                    if isinstance(raw_site, ResourceSite)
+                    else ResourceSite.model_validate(raw_site)
+                    for raw_site in raw_sites
+                ]
+                # 创建入口已由 ResourceDict 统一补全和校验 owner/template；Deck 只采用规范值。
+                self.unilabos_uuid = self.sites[0].material_uuid
+                template_name = self.sites[0].template_name
+            else:
+                native_sites = [
+                    raw_site
+                    if isinstance(raw_site, PLRSerializedSite)
+                    else PLRSerializedSite.model_validate(raw_site)
+                    for raw_site in raw_sites
+                ]
+                self.sites = []
+                for index, native in enumerate(native_sites):
                     if native.occupied_by is not None:
                         self._site_expected_occupant_names[index] = native.occupied_by
-                    site = ResourceSite(
-                        uuid=str(uuid.uuid4()),
-                        template_name=template_name,
-                        material_uuid=str(self.unilabos_uuid),
-                        index=index,
-                        label=native.label,
-                        visible=native.visible,
-                        occupied_material_uuid=None,
-                        position_x=native.position.x,
-                        position_y=native.position.y,
-                        position_z=native.position.z,
-                        width=native.size.width,
-                        length=native.size.height,
-                        depth=native.size.depth,
-                        content_type=list(native.content_type),
+                    self.sites.append(
+                        ResourceSite(
+                            uuid=str(uuid.uuid4()),
+                            template_name=template_name,
+                            material_uuid=str(self.unilabos_uuid),
+                            index=index,
+                            label=native.label,
+                            visible=native.visible,
+                            occupied_material_uuid=None,
+                            position_x=native.position.x,
+                            position_y=native.position.y,
+                            position_z=native.position.z,
+                            width=native.size.width,
+                            length=native.size.height,
+                            depth=native.size.depth,
+                            content_type=list(native.content_type),
+                        )
                     )
-            if site.material_uuid != str(self.unilabos_uuid):
-                raise ValueError(
-                    f"Deck {name} 的 Site {site.label} material_uuid={site.material_uuid!r} "
-                    f"与 Deck UUID={self.unilabos_uuid!r} 冲突"
-                )
-            if site.template_name != template_name:
-                raise ValueError(
-                    f"Deck {name} 的 Site {site.label} template_name={site.template_name!r} "
-                    f"与 Deck template={template_name!r} 冲突"
-                )
+
+        set_plr_template_name(self, template_name)
+        for index, site in enumerate(self.sites):
             self._site_expected_occupants[index] = site.occupied_material_uuid
-            self._sites.append(site)
 
         # _ordering: label -> None, 用于外部通过 list(keys()).index(site) 将 Tn 转换为 spot index
         self._ordering = collections.OrderedDict(
-            (site.label, None) for site in self._sites
+            (site.label, None) for site in self.sites
         )
 
     def _get_site_location(self, idx: int) -> Coordinate:
-        site = self._sites[idx]
+        site = self.sites[idx]
         return Coordinate(site.position_x, site.position_y, site.position_z)
 
     def _get_site_resource(self, idx: int) -> Optional[Resource]:
@@ -277,7 +269,7 @@ class PRCXI9300Deck(Deck):
         if spot is not None:
             idx = spot
         else:
-            for i, site in enumerate(self._sites):
+            for i, site in enumerate(self.sites):
                 site_loc = self._get_site_location(i)
                 if site.label == resource.name:
                     idx = i
@@ -287,25 +279,25 @@ class PRCXI9300Deck(Deck):
                     break
 
         if idx is None:
-            for i in range(len(self._sites)):
+            for i in range(len(self.sites)):
                 if self._get_site_resource(i) is None:
                     idx = i
                     break
 
         if idx is None:
             raise ValueError(f"No available site on deck '{self.name}' for resource '{resource.name}'")
-        if idx < 0 or idx >= len(self._sites):
+        if idx < 0 or idx >= len(self.sites):
             raise ValueError(f"Deck {self.name} 不存在 Site index={idx}")
 
         if not reassign and self._get_site_resource(idx) is not None:
-            raise ValueError(f"Site {idx} ('{self._sites[idx].label}') is already occupied")
+            raise ValueError(f"Site {idx} ('{self.sites[idx].label}') is already occupied")
 
         expected_occupant = self._site_expected_occupants.get(idx)
         current_occupant_uuid = getattr(resource, "unilabos_uuid", "")
         if expected_occupant:
             if current_occupant_uuid and str(current_occupant_uuid) != expected_occupant:
                 raise ValueError(
-                    f"Deck {self.name} 的 Site {self._sites[idx].label} 期望物料 UUID "
+                    f"Deck {self.name} 的 Site {self.sites[idx].label} 期望物料 UUID "
                     f"{expected_occupant!r}，实际为 {current_occupant_uuid!r}"
                 )
             if not current_occupant_uuid:
@@ -314,7 +306,7 @@ class PRCXI9300Deck(Deck):
         expected_name = self._site_expected_occupant_names.get(idx)
         if expected_name and resource.name != expected_name:
             raise ValueError(
-                f"Deck {self.name} 的 Site {self._sites[idx].label} 期望物料 {expected_name!r}，"
+                f"Deck {self.name} 的 Site {self.sites[idx].label} 期望物料 {expected_name!r}，"
                 f"实际为 {resource.name!r}"
             )
         if not current_occupant_uuid:
@@ -322,7 +314,7 @@ class PRCXI9300Deck(Deck):
             resource.unilabos_uuid = current_occupant_uuid
         loc = self._get_site_location(idx)
         super().assign_child_resource(resource, location=loc, reassign=reassign)
-        self._sites[idx] = self._sites[idx].model_copy(
+        self.sites[idx] = self.sites[idx].model_copy(
             update={"occupied_material_uuid": str(current_occupant_uuid)}
         )
         self._site_expected_occupant_names.pop(idx, None)
@@ -331,12 +323,12 @@ class PRCXI9300Deck(Deck):
         """移除物料时同步清空内部 ResourceSite 的占用关系。"""
 
         site_index = next(
-            (index for index in range(len(self._sites)) if self._get_site_resource(index) is resource),
+            (index for index in range(len(self.sites)) if self._get_site_resource(index) is resource),
             None,
         )
         super().unassign_child_resource(resource)
         if site_index is not None:
-            self._sites[site_index] = self._sites[site_index].model_copy(
+            self.sites[site_index] = self.sites[site_index].model_copy(
                 update={"occupied_material_uuid": None}
             )
             self._site_expected_occupants[site_index] = None
@@ -347,7 +339,7 @@ class PRCXI9300Deck(Deck):
 
     def serialize(self) -> dict:
         data = super().serialize()
-        data["sites"] = self.sites
+        data["sites"] = self._serialize_plr_sites()
         return data
 
 
