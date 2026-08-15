@@ -10,6 +10,7 @@ from unilabos.resources.resource_state import (
 )
 from unilabos.resources.resource_tracker import (
     EXTRA_RESOURCE_CLASS,
+    EXTRA_RESOURCE_META_DATA,
     ResourceDict,
 )
 
@@ -75,6 +76,62 @@ def test_template_name_rejects_conflicting_extra():
             _resource_payload(
                 template_name="CanonicalTemplate",
                 extra={EXTRA_RESOURCE_CLASS: "LegacyTemplate"},
+            )
+        )
+
+
+def test_resource_meta_data_is_kept_only_at_root():
+    resource = ResourceDict.model_validate(
+        _resource_payload(
+            meta_data={"vendor": {"lot": "A-1"}, "priority": 2},
+            config={"type": "RegularContainer", "driver": "virtual"},
+            data={"runtime": "kept"},
+        )
+    )
+
+    assert resource.meta_data == {"vendor": {"lot": "A-1"}, "priority": 2}
+    assert "meta_data" not in resource.config
+    assert "meta_data" not in resource.data
+    assert EXTRA_RESOURCE_META_DATA not in resource.extra
+
+
+def test_resource_meta_data_sidecar_is_promoted_and_removed():
+    resource = ResourceDict.model_validate(
+        _resource_payload(
+            extra={
+                EXTRA_RESOURCE_META_DATA: {"vendor": {"lot": "legacy"}},
+                "transport_trace": "kept",
+            }
+        )
+    )
+
+    assert resource.meta_data == {"vendor": {"lot": "legacy"}}
+    assert resource.extra == {"transport_trace": "kept"}
+
+
+def test_resource_meta_data_legacy_duplicates_are_checked_and_removed():
+    meta_data = {"vendor": {"lot": "legacy"}}
+    resource = ResourceDict.model_validate(
+        _resource_payload(
+            meta_data=meta_data,
+            config={"type": "RegularContainer", "meta_data": meta_data},
+            data={"runtime": "kept", "meta_data": meta_data},
+            extra={EXTRA_RESOURCE_META_DATA: meta_data},
+        )
+    )
+
+    assert resource.meta_data == meta_data
+    assert resource.config == {"type": "RegularContainer"}
+    assert resource.data == {"runtime": "kept"}
+    assert resource.extra == {}
+
+
+def test_resource_meta_data_rejects_conflicting_sidecar():
+    with pytest.raises(ValidationError, match="meta_data.*extra.*冲突"):
+        ResourceDict.model_validate(
+            _resource_payload(
+                meta_data={"vendor": "canonical"},
+                extra={EXTRA_RESOURCE_META_DATA: {"vendor": "stale"}},
             )
         )
 

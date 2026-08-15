@@ -13,6 +13,7 @@ from unilabos.resources.itemized_carrier import ItemizedCarrier
 from unilabos.resources.site_definition import normalize_available_sites
 from unilabos.resources.resource_tracker import (
     EXTRA_RESOURCE_CLASS,
+    EXTRA_RESOURCE_META_DATA,
     EXTRA_SITES,
     DeviceNodeResourceTracker,
     PLRSerializedSite,
@@ -903,6 +904,7 @@ def test_graphio_keeps_protocol_fields_at_resource_root():
         uuid=owner_uuid,
         template_name="StrictCarrier",
         resource_template_uuid="template-uuid",
+        meta_data={"vendor": {"lot": "A-1"}},
         sites=[
             _site_payload(
                 owner_uuid,
@@ -921,6 +923,9 @@ def test_graphio_keeps_protocol_fields_at_resource_root():
     assert dumped["template_name"] == "StrictCarrier"
     assert dumped["resource_template_uuid"] == "template-uuid"
     assert dumped["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
+    assert dumped["meta_data"] == {"vendor": {"lot": "A-1"}}
+    assert "meta_data" not in dumped["config"]
+    assert "meta_data" not in dumped["data"]
     assert dumped["sites"][0]["pose"]["position3d"]["x"] == 4.0
     assert dumped["config"]["vendor_config"] == "driver-only"
     assert "sites" not in dumped["config"]
@@ -966,6 +971,7 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
             },
             "template_name": "StrictCarrier",
             "resource_template_uuid": "template-uuid",
+            "meta_data": {"vendor": {"lot": "A-1"}},
             "pose": {
                 "size": {"width": 100, "height": 200, "depth": 30},
                 "position": {"x": 1, "y": 2, "z": 3},
@@ -994,6 +1000,7 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
 
     assert "available_sites" not in config
     assert config["resource_template_uuid"] == "template-uuid"
+    assert config[EXTRA_RESOURCE_META_DATA] == {"vendor": {"lot": "A-1"}}
     assert config["pose"]["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
     assert config["pose"]["position3d"] == {"x": 10.0, "y": 20.0, "z": 30.0}
     assert config["sites"][0]["uuid"] == site_uuid
@@ -1025,10 +1032,13 @@ def test_ros_resource_config_transport_normalizes_root_site_fields():
             "type": "carrier",
             "class": "",
             "position": None,
+            "meta_data": {"vendor": {"lot": "A-1"}},
             "config": {},
             "data": {},
         },
     )
     restored_transport = message_converter.convert_from_ros_msg(ros_resource)
     assert restored_transport["position"] is None
+    assert restored_transport["meta_data"] == {"vendor": {"lot": "A-1"}}
+    assert EXTRA_RESOURCE_META_DATA not in restored_transport["config"]
     assert message_converter.ROS_CONFIG_POSITION_UNKNOWN not in restored_transport["config"]

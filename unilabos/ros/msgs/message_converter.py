@@ -172,8 +172,37 @@ _msg_converter: Dict[Type, Any] = {
 def obtain_config_with_root_fields(x: dict):
     """把 ROS Resource 尚未定义的根字段无损暂存到 config。"""
 
+    from unilabos.resources.resource_tracker import EXTRA_RESOURCE_META_DATA
 
     config = dict(x.get("config") or {})
+    missing = object()
+    legacy_config_meta_data = config.pop("meta_data", missing)
+    config_meta_data = config.pop(EXTRA_RESOURCE_META_DATA, missing)
+    root_meta_data = x.get("meta_data")
+    if "meta_data" not in x:
+        root_meta_data = {}
+        if legacy_config_meta_data is not missing:
+            root_meta_data = legacy_config_meta_data
+        if config_meta_data is not missing:
+            root_meta_data = config_meta_data
+    if isinstance(root_meta_data, BaseModel):
+        root_meta_data = root_meta_data.model_dump()
+    if not isinstance(root_meta_data, dict):
+        raise ValueError("根字段 meta_data 必须是对象")
+    if config_meta_data is not missing:
+        if not isinstance(config_meta_data, dict):
+            raise ValueError(f"config.{EXTRA_RESOURCE_META_DATA} 必须是对象")
+        if config_meta_data != root_meta_data:
+            raise ValueError(
+                f"根字段 meta_data 与 config.{EXTRA_RESOURCE_META_DATA} 冲突"
+            )
+    if legacy_config_meta_data is not missing:
+        if not isinstance(legacy_config_meta_data, dict):
+            raise ValueError("config.meta_data 必须是对象")
+        if legacy_config_meta_data != root_meta_data:
+            raise ValueError("根字段 meta_data 与 config.meta_data 冲突")
+    # ROS Resource 尚无 meta_data 字段；该键仅用于传输，入站后立即移除。
+    config[EXTRA_RESOURCE_META_DATA] = root_meta_data
     position_unknown_marker = config.pop(ROS_CONFIG_POSITION_UNKNOWN, None)
     if position_unknown_marker is not None and not isinstance(position_unknown_marker, bool):
         raise ValueError(f"config.{ROS_CONFIG_POSITION_UNKNOWN} 必须是布尔值")
@@ -265,9 +294,14 @@ def json_or_yaml_loads(data: str) -> Any:
 def resource_msg_to_dict(x: Any) -> Dict[str, Any]:
     """把 ROS Resource 转成规范字典，并恢复可空动态位置。"""
 
+    from unilabos.resources.resource_tracker import EXTRA_RESOURCE_META_DATA
+
     config = json_or_yaml_loads(x.config or "{}")
     if not isinstance(config, dict):
         raise ValueError("ROS Resource.config 必须解码为对象")
+    meta_data = config.pop(EXTRA_RESOURCE_META_DATA, {})
+    if not isinstance(meta_data, dict):
+        raise ValueError(f"config.{EXTRA_RESOURCE_META_DATA} 必须是对象")
     position_unknown = config.pop(ROS_CONFIG_POSITION_UNKNOWN, False)
     if not isinstance(position_unknown, bool):
         raise ValueError(f"config.{ROS_CONFIG_POSITION_UNKNOWN} 必须是布尔值")
@@ -287,6 +321,7 @@ def resource_msg_to_dict(x: Any) -> Dict[str, Any]:
         "position": position,
         "config": config,
         "data": json_or_yaml_loads(x.data or "{}"),
+        "meta_data": meta_data,
     }
 
 

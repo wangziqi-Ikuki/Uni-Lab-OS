@@ -13,6 +13,7 @@ from unilabos.resources.resource_pose import (
 )
 from unilabos.resources.resource_tracker import (
     EXTRA_RESOURCE_CLASS,
+    EXTRA_RESOURCE_META_DATA,
     RESOURCE_ROOT_FIELDS,
     TRACKER_STATE_KEYS,
     ResourceDict,
@@ -110,7 +111,10 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     container.tracker.add_liquid(None, 10.0)
     container.tracker.remove_liquid(20.0)
     container.unilabos_uuid = str(uuid4())
-    container.unilabos_extra = {EXTRA_RESOURCE_CLASS: "BeakerTemplate"}
+    container.unilabos_extra = {
+        EXTRA_RESOURCE_CLASS: "BeakerTemplate",
+        EXTRA_RESOURCE_META_DATA: {"vendor": {"lot": "A-1"}},
+    }
 
     tree = ResourceTreeSet.from_plr_resources([container], known_newly_created=True)
     root = tree.root_nodes[0].res_content
@@ -130,6 +134,8 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     assert all(state_key not in root.data for state_key in TRACKER_STATE_KEYS)
     assert root.template_name == "BeakerTemplate"
     assert EXTRA_RESOURCE_CLASS not in root.extra
+    assert root.meta_data == {"vendor": {"lot": "A-1"}}
+    assert EXTRA_RESOURCE_META_DATA not in root.extra
 
     # 静态 pose 与动态 position 可不同；PLR location 只跟随动态 position，
     # 静态几何通过 UniLabOS sidecar 无损往返。
@@ -154,6 +160,9 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     restored = tree.to_plr_resources(skip_devices=False)[0]
     assert restored.serialize_state() == original_state
     assert restored.unilabos_extra[EXTRA_RESOURCE_CLASS] == "BeakerTemplate"
+    assert restored.unilabos_extra[EXTRA_RESOURCE_META_DATA] == {
+        "vendor": {"lot": "A-1"}
+    }
     assert restored.location == Coordinate(40, 50, 60)
 
     roundtripped = ResourceTreeSet.from_plr_resources(
@@ -162,6 +171,7 @@ def test_plr_container_tracker_state_survives_resource_tree_roundtrip(monkeypatc
     assert roundtripped.position.model_dump() == {"x": 40.0, "y": 50.0, "z": 60.0}
     assert roundtripped.pose.position.model_dump() == {"x": 1.0, "y": 2.0, "z": 3.0}
     assert roundtripped.pose.position3d.model_dump() == {"x": 10.0, "y": 20.0, "z": 30.0}
+    assert roundtripped.meta_data == {"vendor": {"lot": "A-1"}}
 
 
 def test_plr_resource_without_location_preserves_unknown_position(monkeypatch):

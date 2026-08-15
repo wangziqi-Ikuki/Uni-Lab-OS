@@ -46,6 +46,7 @@ EXTRA_RESOURCE_CLASS = "unilabos_resource_class"
 EXTRA_CLASS = EXTRA_RESOURCE_CLASS
 FRONTEND_POSE_EXTRA = "unilabos_frontend_pose_extra"
 EXTRA_RESOURCE_POSE = "unilabos_resource_pose"
+EXTRA_RESOURCE_META_DATA = "unilabos_resource_meta_data"
 EXTRA_SAMPLE_UUID = "sample_uuid"
 EXTRA_UNILABOS_SAMPLE_UUID = "unilabos_sample_uuid"
 EXTRA_SITES = "sites"
@@ -329,6 +330,7 @@ class ResourceDictType(TypedDict):
     config: Dict[str, Any]
     data: Dict[str, Any]
     extra: Dict[str, Any]
+    meta_data: Dict[str, JsonValue]
     machine_name: str
     barcode: str
     barcode_symbology: str
@@ -371,6 +373,10 @@ class ResourceDict(BaseModel):
     config: Dict[str, Any] = Field(description="Resource configuration")
     data: Dict[str, Any] = Field(description="Resource data, eg: container liquid data")
     extra: Dict[str, Any] = Field(description="UniLab communication and conversion metadata")
+    meta_data: Dict[str, JsonValue] = Field(
+        description="Canonical resource metadata",
+        default_factory=dict,
+    )
     machine_name: str = Field(description="Machine this resource belongs to", default="")
     # 由pylabrobot序列化到config，由 get_resource_instance_from_dict 统一提升到此根字段并移出 config
     barcode: str = Field(description="Material barcode", default="")  #
@@ -464,6 +470,34 @@ class ResourceDict(BaseModel):
         content["uuid"] = resolved_uuid
 
         extra_template_name = extra.pop(EXTRA_RESOURCE_CLASS, None)
+        missing = object()
+        extra_meta_data = extra.pop(EXTRA_RESOURCE_META_DATA, missing)
+        data_meta_data = data.pop("meta_data", missing)
+        root_meta_data = content.get("meta_data", missing)
+
+        def normalize_meta_data(raw_meta_data: Any, source: str) -> Optional[Dict[str, Any]]:
+            if raw_meta_data is missing:
+                return None
+            if isinstance(raw_meta_data, BaseModel):
+                raw_meta_data = raw_meta_data.model_dump()
+            if not isinstance(raw_meta_data, Mapping):
+                raise ValueError(f"{source} 必须是对象")
+            return copy.deepcopy(dict(raw_meta_data))
+
+        resolved_meta_data: Optional[Dict[str, Any]] = None
+        resolved_meta_data_source = ""
+        for source, raw_meta_data in (
+            ("根字段 meta_data", root_meta_data),
+            ("data.meta_data", data_meta_data),
+            (f"extra.{EXTRA_RESOURCE_META_DATA}", extra_meta_data),
+        ):
+            normalized_meta_data = normalize_meta_data(raw_meta_data, source)
+            if normalized_meta_data is None:
+                continue
+            if resolved_meta_data is not None and normalized_meta_data != resolved_meta_data:
+                raise ValueError(f"{resolved_meta_data_source} 与 {source} 冲突")
+            resolved_meta_data = normalized_meta_data
+            resolved_meta_data_source = source
         for state_key in TRACKER_STATE_KEYS:
             state_value = data.pop(state_key, None)
             if content.get(state_key) is None and state_value is not None:
@@ -476,6 +510,21 @@ class ResourceDict(BaseModel):
             config = {}
         else:
             config = copy.deepcopy(config)
+        config_meta_data = config.pop("meta_data", missing)
+        normalized_config_meta_data = normalize_meta_data(
+            config_meta_data,
+            "config.meta_data",
+        )
+        if normalized_config_meta_data is not None:
+            if (
+                resolved_meta_data is not None
+                and normalized_config_meta_data != resolved_meta_data
+            ):
+                raise ValueError(
+                    f"{resolved_meta_data_source} 与 config.meta_data 冲突"
+                )
+            resolved_meta_data = normalized_config_meta_data
+        content["meta_data"] = resolved_meta_data or {}
         content["config"] = config
 
         config_template_name = config.pop("template_name", None)
@@ -1320,7 +1369,11 @@ class ResourceDictInstance(object):
         )
         res_dict["extra"] = copy.deepcopy(res_dict.get("extra") or {})
         res_dict["extra"][EXTRA_RESOURCE_POSE] = self.res_content.pose.model_dump()
+        res_dict["extra"][EXTRA_RESOURCE_META_DATA] = copy.deepcopy(
+            self.res_content.meta_data
+        )
         del res_dict["pose"]
+        del res_dict["meta_data"]
         barcode = res_dict.pop("barcode", "")
         symbology = res_dict.pop("barcode_symbology", "")
         res_dict["barcode"] = (
@@ -1584,8 +1637,22 @@ class ResourceTreeSet(object):
             extra.pop(EXTRA_RESOURCE_CLASS, None)
 
             static_pose = extra.pop(EXTRA_RESOURCE_POSE, None)
+            resource_meta_data = extra.pop(EXTRA_RESOURCE_META_DATA, {})
+            if not isinstance(resource_meta_data, Mapping):
+                raise ValueError(
+                    f"{res.name}.unilabos_extra.{EXTRA_RESOURCE_META_DATA} 必须是对象"
+                )
             legacy_pose_extra = extra.pop(FRONTEND_POSE_EXTRA, None)
-            uuid_list.append((uid, parent_uuid, extra, static_pose, legacy_pose_extra))
+            uuid_list.append(
+                (
+                    uid,
+                    parent_uuid,
+                    extra,
+                    static_pose,
+                    legacy_pose_extra,
+                    copy.deepcopy(dict(resource_meta_data)),
+                )
+            )
             for child in res.children:
                 build_uuid_mapping(child, uuid_list, uid)
 
@@ -1596,7 +1663,14 @@ class ResourceTreeSet(object):
             states: dict,
             uuids: list,
         ) -> ResourceDictInstance:
-            current_uuid, parent_uuid, extra, static_pose, legacy_pose_extra = uuids.pop(0)
+            (
+                current_uuid,
+                parent_uuid,
+                extra,
+                static_pose,
+                legacy_pose_extra,
+                resource_meta_data,
+            ) = uuids.pop(0)
 
             raw_pos = (
                 {"x": d["location"]["x"], "y": d["location"]["y"], "z": d["location"]["z"]}
@@ -1665,6 +1739,7 @@ class ResourceTreeSet(object):
                 },
                 "data": states[d["name"]],
                 "extra": extra,
+                "meta_data": resource_meta_data,
                 "sites": extract_plr_sites(plr_resource, d),
                 "sites_initialized": True,
             }
@@ -1730,6 +1805,9 @@ class ResourceTreeSet(object):
             all_states[node.res_content.name] = assemble_tracker_state(node.res_content)
             plr_extra = copy.deepcopy(node.res_content.extra)
             plr_extra[EXTRA_RESOURCE_POSE] = node.res_content.pose.model_dump()
+            plr_extra[EXTRA_RESOURCE_META_DATA] = copy.deepcopy(
+                node.res_content.meta_data
+            )
             plr_extra[FRONTEND_POSE_EXTRA] = node.res_content.pose.extra
             plr_extra[EXTRA_RESOURCE_CLASS] = node.res_content.template_name
             name_to_extra[node.res_content.name] = plr_extra

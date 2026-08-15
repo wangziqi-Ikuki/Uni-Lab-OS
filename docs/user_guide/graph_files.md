@@ -823,7 +823,8 @@ class ResourceDict(BaseModel):
     # === 配置和数据 ===
     config: Dict[str, Any]           # 设备配置参数
     data: Dict[str, Any]             # 运行时状态数据
-    extra: Dict[str, Any]            # 额外自定义数据
+    extra: Dict[str, Any]            # UniLab 通信/转换扩展数据
+    meta_data: Dict[str, JsonValue]  # 资源业务元数据（规范根字段）
 
     # === 元数据 ===
     description: str                 # 资源描述
@@ -841,6 +842,10 @@ class ResourceDict(BaseModel):
 
 资源脱离父节点后若实验室根坐标暂时未知，`position` 必须保持 `null`；Adapter
 不得沿用旧的 parent-local 坐标，也不得自动补成 `{x: 0, y: 0, z: 0}`。
+
+资源业务元数据只保存在根级 `meta_data`，不得复制进 `config`、`data` 或规范
+`extra`。PLR/ROS 缺少原生字段时会使用保留的传输 sidecar 往返；Adapter 入站后
+立即将其提升到根字段并移除 sidecar。
 
 ```python
 class ResourceDictPosition(BaseModel):

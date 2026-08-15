@@ -21,6 +21,7 @@ from unilabos.resources.resource_state import (
 from unilabos.ros.msgs.message_converter import convert_to_ros_msg
 from unilabos.resources.resource_tracker import (
     EXTRA_RESOURCE_CLASS,
+    EXTRA_RESOURCE_META_DATA,
     EXTRA_RESOURCE_POSE,
     RESOURCE_ROOT_FIELDS,
     TRACKER_STATE_KEYS,
@@ -675,6 +676,8 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
     def resource_ulab_to_plr_inner(resource: dict):
         all_states[resource["name"]] = tracker_state(resource)
         config = dict(resource.get("config") or {})
+        missing = object()
+        config_meta_data = config.pop("meta_data", missing)
         root_sites = resource.get("sites")
         if root_sites is None:
             root_sites = config.get("sites")
@@ -696,6 +699,34 @@ def resource_ulab_to_plr(resource: dict, plr_model=False) -> "ResourcePLR":
         all_templates[resource["name"]] = template_name
         all_uuids[resource["name"]] = str(resource["uuid"])
         plr_extra = copy.deepcopy(resource_extra)
+        sidecar_meta_data = plr_extra.pop(EXTRA_RESOURCE_META_DATA, missing)
+        root_meta_data = resource.get("meta_data")
+        if "meta_data" not in resource:
+            root_meta_data = {}
+            if config_meta_data is not missing:
+                root_meta_data = config_meta_data
+            if sidecar_meta_data is not missing:
+                root_meta_data = sidecar_meta_data
+        if not isinstance(root_meta_data, dict):
+            raise ValueError(f"资源 {resource['name']} 的 meta_data 必须是对象")
+        if sidecar_meta_data is not missing:
+            if not isinstance(sidecar_meta_data, dict):
+                raise ValueError(
+                    f"资源 {resource['name']} 的 extra.{EXTRA_RESOURCE_META_DATA} 必须是对象"
+                )
+            if sidecar_meta_data != root_meta_data:
+                raise ValueError(
+                    f"资源 {resource['name']} 的根字段 meta_data 与 "
+                    f"extra.{EXTRA_RESOURCE_META_DATA} 冲突"
+                )
+        if config_meta_data is not missing:
+            if not isinstance(config_meta_data, dict):
+                raise ValueError(f"资源 {resource['name']} 的 config.meta_data 必须是对象")
+            if config_meta_data != root_meta_data:
+                raise ValueError(
+                    f"资源 {resource['name']} 的根字段 meta_data 与 config.meta_data 冲突"
+                )
+        plr_extra[EXTRA_RESOURCE_META_DATA] = copy.deepcopy(root_meta_data)
         plr_extra[EXTRA_RESOURCE_POSE] = ResourceDictPosition.model_validate(
             resource.get("pose") or {}
         ).model_dump()
@@ -808,7 +839,12 @@ def resource_plr_to_ulab(resource_plr: "ResourcePLR", parent_name: str = None, w
     ) -> dict:
         site_defs = extract_plr_sites(plr_node, d)
         plr_extra = copy.deepcopy(getattr(plr_node, "unilabos_extra", {}) or {})
-        static_pose = plr_extra.get(EXTRA_RESOURCE_POSE)
+        resource_meta_data = plr_extra.pop(EXTRA_RESOURCE_META_DATA, {})
+        if not isinstance(resource_meta_data, dict):
+            raise ValueError(
+                f"资源 {d['name']} 的 unilabos_extra.{EXTRA_RESOURCE_META_DATA} 必须是对象"
+            )
+        static_pose = plr_extra.pop(EXTRA_RESOURCE_POSE, None)
         state = copy.deepcopy(all_states[d["name"]])
         tracker_roots = {}
         for state_key in TRACKER_STATE_KEYS:
@@ -858,6 +894,7 @@ def resource_plr_to_ulab(resource_plr: "ResourcePLR", parent_name: str = None, w
                 if k not in ["name", "children", "parent_name", "location", "sites", "template_name"]
             },
             "data": state,
+            "meta_data": resource_meta_data,
             "sites": [site.model_dump() for site in site_defs] if site_defs is not None else None,
             **tracker_roots,
         }
